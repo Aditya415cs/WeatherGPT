@@ -1,89 +1,112 @@
 # WeatherGPT
 
-A responsive weather dashboard web application with an AI weather chatbot.
+A responsive, dark-themed weather dashboard with live forecasts and an AI weather
+assistant.
 
-## Tech Stack
-
-- **Frontend**: React + Vite + TypeScript
+- **Frontend**: React + Vite + TypeScript (no UI framework — hand-written CSS)
 - **Backend**: Python + FastAPI
-- **Weather Data**: Open-Meteo API
-- **AI Chatbot**: Groq API
+- **Weather data**: [Open-Meteo](https://open-meteo.com) (no key required)
+- **AI assistant**: [Groq](https://groq.com) chat completions
 
-## Project Structure
+## Features
+
+- Search any city and pick from real geocoding results
+- Current conditions: temperature, condition, feels-like, humidity, wind,
+  visibility, UV index, precipitation, sunrise and sunset
+- 12-hour hourly forecast with precipitation chance
+- 7-day forecast with daily low/high temperature ranges
+- AI chat grounded in the selected location's live weather
+  (suggested questions, Enter to send, Shift+Enter for a newline, retry on error)
+- Responsive layout for desktop and mobile
+
+## Project structure
 
 ```
 WeatherGPT/
-├── frontend/          # React + Vite + TypeScript
+├── backend/
+│   ├── main.py            # FastAPI app: weather + chat endpoints
+│   ├── requirements.txt
+│   ├── .env.example       # copy to .env and add your Groq key
+│   └── ...
+├── frontend/
 │   ├── src/
+│   │   ├── App.tsx        # header, navigation, shared location state
+│   │   ├── api.ts         # typed API client
+│   │   ├── types.ts       # backend response types
+│   │   ├── components/    # dashboard, chat, icons
+│   │   ├── App.css        # design system / component styles
+│   │   └── index.css      # theme, reset, background
 │   ├── index.html
-│   ├── package.json
-│   └── ...
-├── backend/           # FastAPI
-│   ├── main.py
 │   ├── .env.example
-│   └── ...
+│   └── package.json
 ├── .gitignore
 └── README.md
 ```
 
-## Setup & Run
+## Setup & run
 
 ### Prerequisites
 
-- Node.js (v18+)
-- Python (v3.10+)
+- Node.js 18+
+- Python 3.10+
 
 ### 1. Backend
 
 ```bash
 cd backend
 python -m venv venv
-# Activate venv:
-# Windows: .\venv\Scripts\activate
-# macOS/Linux: source venv/bin/activate
+# Windows:        .\venv\Scripts\activate
+# macOS/Linux:    source venv/bin/activate
 
-pip install -r requirements.txt  # or: pip install fastapi uvicorn
+pip install -r requirements.txt
 
-# Create .env file:
+# Create your env file and add a Groq key (https://console.groq.com/keys):
 cp .env.example .env
-# Edit .env and add your GROQ_API_KEY
 
-# Run the backend:
+# Run the API (loads backend/.env automatically):
 uvicorn main:app --reload
-# Server will run at http://127.0.0.1:8000
+# -> http://127.0.0.1:8000
 ```
+
+If `GROQ_API_KEY` is missing, weather still works but `/api/chat` returns a clear
+error. The default model is `openai/gpt-oss-120b`; override it with `GROQ_MODEL`.
 
 ### 2. Frontend
 
 ```bash
 cd frontend
 npm install
-
-# Start the development server:
 npm run dev
-# Server will run at http://localhost:5173
+# -> http://localhost:5173
 ```
 
-### 3. Combined (development)
+The frontend calls the backend directly using `VITE_WEATHER_API_URL`
+(default `http://127.0.0.1:8000`); CORS for the Vite ports is enabled in the
+backend. No proxy is required.
 
-You can run both concurrently:
+## API endpoints
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/health` | Health check |
+| GET | `/api/weather/search?q=` | Geocoding / city search |
+| GET | `/api/weather/current?lat=&lon=&name=` | Current conditions |
+| GET | `/api/weather/hourly?lat=&lon=&hours=` | Hourly forecast |
+| GET | `/api/weather/daily?lat=&lon=` | 7-day forecast |
+| POST | `/api/chat` | AI assistant (Groq) |
+
+## Checks
 
 ```bash
-# In one terminal:
-cd backend && uvicorn main:app --reload
-
-# In another terminal:
-cd frontend && npm run dev
+# Frontend type-check + production build
+cd frontend
+npx tsc --noEmit
+npm run build
 ```
 
-The frontend will proxy API calls to the backend, or you can configure Vite's `server.proxy` to route `/api` requests to the backend.
+## Notes
 
-## Environment Variables
-
-See `.env.example` in the `backend/` directory for the expected variables. Never commit real API keys.
-
-## MVP Features (planned)
-
-1. Weather dashboard - current weather, hourly forecast, 7-day forecast
-2. AI weather chat - answers using real weather data
-3. Responsive UI for desktop and mobile browsers
+- Never commit real API keys. `backend/.env` is git-ignored; only
+  `.env.example` is tracked.
+- If the UI ever shows stale data, make sure only **one** backend is running on
+  port 8000 (`netstat -ano | findstr :8000`) and restart it after backend changes.

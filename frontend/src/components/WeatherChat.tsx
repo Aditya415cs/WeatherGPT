@@ -1,268 +1,274 @@
-import { useState, useEffect, useCallback } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { FormEvent, KeyboardEvent, ReactNode } from "react";
+import { sendChatMessage } from "../api";
+import type { ChatHistoryMessage, SelectedLocation } from "../types";
+import {
+  AlertIcon,
+  MapPinIcon,
+  RefreshIcon,
+  SendIcon,
+  SparklesIcon,
+} from "./icons";
 
-type Author = "user" | "assistant";
-
-type Message = {
-  id: number;
-  author: Author;
-  text: string;
-};
-
-interface ChatSuggestion {
-  label: string;
-  onClick: () => void;
+interface WeatherChatProps {
+  location: SelectedLocation;
 }
 
-const SUGGESTED_QUESTIONS: ChatSuggestion[] = [
-  { label: "What's the weather like right now?", onClick: () => "current" },
-  { label: "Will it rain tomorrow?", onClick: () => "rain_tomorrow" },
-  { label: "How should I dress for today?", onClick: () => "dress_today" },
-  { label: "What's the forecast for this weekend?", onClick: () => "weekend_forecast" },
-  { label: "Any weather alerts I should know about?", onClick: () => "weather_alerts" },
+interface Message {
+  id: number;
+  role: "user" | "assistant";
+  text: string;
+}
+
+const SUGGESTIONS = [
+  "What's the weather like right now?",
+  "Will it rain tomorrow?",
+  "How should I dress today?",
+  "What's the weekend forecast?",
 ];
 
-interface ChatInputProps {
-  value: string;
-  onChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
-  onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => void;
-  disabled: boolean;
-  placeholder: string;
+let messageId = 0;
+const nextId = () => ++messageId;
+
+// Render a small subset of Markdown safely: **bold** and `code`.
+function renderMessageText(text: string): ReactNode {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.map((part, index) => {
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return <strong key={index}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return <code key={index}>{part.slice(1, -1)}</code>;
+    }
+    return <span key={index}>{part}</span>;
+  });
 }
 
-interface ChatOutputProps {
-  messages: Message[];
-  onClear: () => void;
-}
-
-const API_BASE_URL = import.meta.env.VITE_WEATHER_API_URL || "http://127.0.0.1:8000";
-
-export function WeatherChat() {
+export function WeatherChat({ location }: WeatherChatProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [selectedLocation, setSelectedLocation] = useState<{
-    name: string;
-    latitude: number;
-    longitude: number;
-  } | null>(null);
+  const [lastFailed, setLastFailed] = useState<string | null>(null);
+  const messagesRef = useRef<HTMLDivElement>(null);
 
-  // Load selected location from dashboard via event listener or context
-  // For now, we'll use the selected location state
-
-  // Use effect to sync with dashboard location selection
   useEffect(() => {
-    // Listen for location selection events from the dashboard
-    const handleLocationSelect = (e: CustomEvent) => {
-      const { name, latitude, longitude } = e.detail;
-      setSelectedLocation({ name, latitude, longitude });
-      // Clear chat when location changes?
-      // Not automatically - maintain conversation history
-    };
+    const container = messagesRef.current;
+    if (container) {
+      container.scrollTop = container.scrollHeight;
+    }
+  }, [messages, isLoading, error]);
 
-    window.addEventListener("locationSelected", handleLocationSelect);
-    return () => window.removeEventListener("locationSelected", handleLocationSelect);
-  }, []);
+  // Reset conversation when the selected location changes so answers stay
+  // tied to the right place.
+  useEffect(() => {
+    setMessages([]);
+    setError(null);
+    setLastFailed(null);
+  }, [location.latitude, location.longitude]);
 
-  // Send message to Groq backend
-  const sendToGroq = useCallback(async (userMessage: string) => {
-    if (!userMessage.trim()) return;
-
+  const runRequest = async (text: string, history: ChatHistoryMessage[]) => {
     setIsLoading(true);
     setError(null);
-
     try {
-      const payload = {
-        message: userMessage,
-        location_name: selectedLocation?.name || "",
-        latitude: selectedLocation?.latitude || 0,
-        longitude: selectedLocation?.longitude || 0,
-        history: messages.map((msg) => ({
-          role: msg.author === "user" ? "user" : "assistant",
-          content: msg.text,
-        })),
-      };
-
-      const response = await fetch(`${API_BASE_URL}/api/chat`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(payload),
-        credentials: "include",
+      const data = await sendChatMessage({
+        message: text,
+        location_name: location.displayName,
+        latitude: location.latitude,
+        longitude: location.longitude,
+        history,
       });
-
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.detail || "Failed to get AI response");
-      }
-
-      const data = await response.json();
-
-      // Add AI response to messages
-      const assistantMessage: Message = {
-        id: Date.now(),
-        author: "assistant",
-        text: data.response,
-      };
-
-      setMessages((prev) => [...prev, assistantMessage]);
-    } catch (err: any) {
-      console.error("Chat error:", err);
+      setMessages((prev) => [
+        ...prev,
+        { id: nextId(), role: "assistant", text: data.response },
+      ]);
+      setLastFailed(null);
+    } catch (err) {
       setError(
-        err.response?.status === 500
-          ? "Groq API key not configured. Please check backend settings."
-          : err.message || "Failed to get AI response. Please try again."
+        err instanceof Error
+          ? err.message
+          : "The assistant couldn't respond. Please try again."
       );
+      setLastFailed(text);
     } finally {
       setIsLoading(false);
-      setInput("");
     }
-  }, [messages, selectedLocation]);
+  };
 
-  // Handle sending a message
-  const handleSend = useCallback(() => {
-    if (!input.trim()) return;
-    sendToGroq(input);
-  }, [sendToGroq]);
+  const sendMessage = (raw: string) => {
+    const text = raw.trim();
+    if (!text || isLoading) return;
 
-  // Add a message to the conversation (called when receiving AI response)
-  const addMessage = useCallback(
-    (author: Author, text: string) => {
-      setMessages((prev) => [...prev, { id: Date.now(), author, text }]);
-    },
-    []
-  );
+    const history: ChatHistoryMessage[] = messages.map((m) => ({
+      role: m.role,
+      content: m.text,
+    }));
 
-  // Handle suggested question click
-  const handleSuggestionClick = useCallback(
-    (topic: string) => {
-      const topicMap: Record<string, string> = {
-        current: "What's the weather like right now?",
-        rain_tomorrow: "Will it rain tomorrow?",
-        dress_today: "How should I dress for today?",
-        weekend_forecast: "What's the forecast for this weekend?",
-        weather_alerts: "Any weather alerts I should know about?",
-      };
-      const question = topicMap[topic];
-      if (question && !input.trim()) {
-        setInput(question);
-        handleSend();
-      }
-    },
-    [input, handleSend]
-  );
+    setMessages((prev) => [...prev, { id: nextId(), role: "user", text }]);
+    setInput("");
+    void runRequest(text, history);
+  };
+
+  const retry = () => {
+    if (!lastFailed || isLoading) return;
+    const history: ChatHistoryMessage[] = messages.map((m) => ({
+      role: m.role,
+      content: m.text,
+    }));
+    void runRequest(lastFailed, history);
+  };
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    sendMessage(input);
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      sendMessage(input);
+    }
+  };
+
+  const clearChat = () => {
+    setMessages([]);
+    setError(null);
+    setLastFailed(null);
+    setInput("");
+  };
 
   return (
-    <section className="max-w-2xl mx-auto">
-      <div className="bg-card border border-border rounded-2xl overflow-hidden h-full flex flex-col">
-        {/* Chat header */}
-        <header className="p-4 border-b border-border">
-          <h3 className="text-lg font-bold text-text-h">
-            AI Weather Assistant
-          </h3>
-          <p className="text-sm text-muted-foreground">
-            {selectedLocation
-              ? `Location: ${selectedLocation.name}`
-              : "Ask about the weather"}
-          </p>
+    <div className="chat-page">
+      <div className="chat-shell">
+        <header className="chat-header">
+          <div className="chat-avatar">
+            <SparklesIcon size={22} />
+          </div>
+          <div className="chat-heading">
+            <h2 className="chat-title">AI Weather Assistant</h2>
+            <p className="chat-subtitle">
+              Ask anything about the weather — grounded in live data
+            </p>
+          </div>
+          <div className="chat-location" title="Selected location">
+            <MapPinIcon size={15} />
+            <span>{location.name}</span>
+          </div>
+          {messages.length > 0 && (
+            <button
+              type="button"
+              className="chat-clear"
+              onClick={clearChat}
+              disabled={isLoading}
+            >
+              New chat
+            </button>
+          )}
         </header>
 
-        {/* Messages area */}
-        <div className="flex-1 p-4 overflow-y-auto">
+        <div className="chat-messages" ref={messagesRef}>
           {messages.length === 0 && !isLoading && (
-            <p className="text-center text-muted-foreground py-4">
-              Start by asking a question below
-            </p>
+            <div className="chat-empty">
+              <div className="chat-empty-icon">
+                <SparklesIcon size={30} />
+              </div>
+              <h3 className="chat-empty-title">
+                Hi! I’m your weather assistant
+              </h3>
+              <p className="chat-empty-text">
+                I can answer questions about current conditions and the forecast
+                for <strong>{location.displayName}</strong>. Try one of these:
+              </p>
+              <div className="chat-suggestions">
+                {SUGGESTIONS.map((question) => (
+                  <button
+                    key={question}
+                    type="button"
+                    className="chat-suggestion"
+                    onClick={() => sendMessage(question)}
+                  >
+                    {question}
+                  </button>
+                ))}
+              </div>
+            </div>
           )}
 
-          {isLoading && (
-            <div className="flex items-center justify-center py-8">
-              <div className="spinner-border text-primary" role="status">
-                <span className="visually-hidden">Thinking...</span>
+          {messages.map((message) => (
+            <div
+              key={message.id}
+              className={`chat-row chat-row--${message.role}`}
+            >
+              {message.role === "assistant" && (
+                <span className="chat-bubble-avatar">
+                  <SparklesIcon size={16} />
+                </span>
+              )}
+              <div className={`chat-bubble chat-bubble--${message.role}`}>
+                {renderMessageText(message.text)}
               </div>
-              <span className="text-muted-foreground ms-2">Thinking...</span>
+            </div>
+          ))}
+
+          {isLoading && (
+            <div className="chat-row chat-row--assistant">
+              <span className="chat-bubble-avatar">
+                <SparklesIcon size={16} />
+              </span>
+              <div className="chat-bubble chat-bubble--assistant chat-typing">
+                <span />
+                <span />
+                <span />
+              </div>
             </div>
           )}
 
           {error && (
-            <div className="p-3 mb-3 text-center text-red-600 rounded">
-              <p>{error}</p>
-            </div>
-          )}
-
-          {messages.map((msg) => (
-            <div
-              key={msg.id}
-              className={
-                msg.author === "user"
-                  ? "justify-end"
-                  : "justify-start"
-              }
-            >
-              <div
-                className={
-                  msg.author === "user"
-                    ? "bg-accent text-white rounded-xl px-4 py-2 max-w-[80%] mx-auto"
-                    : "bg-background rounded-xl px-4 py-2 max-w-[80%] mx-auto ml-2"
-                }
-              >
-                <p className="text-sm">{msg.text}</p>
+            <div className="chat-error" role="alert">
+              <AlertIcon size={20} />
+              <div className="chat-error-body">
+                <p>{error}</p>
+                {lastFailed && (
+                  <button
+                    type="button"
+                    className="chat-retry"
+                    onClick={retry}
+                    disabled={isLoading}
+                  >
+                    <RefreshIcon size={15} />
+                    Try again
+                  </button>
+                )}
               </div>
             </div>
-          ))}
+          )}
         </div>
 
-        {/* Suggested questions */}
-        <div className="p-4 border-t border-border">
-          <p className="text-xs text-muted-foreground mb-1">Or ask quickly:</p>
-          <div className="flex flex-wrap gap-2 justify-center">
-            {SUGGESTED_QUESTIONS.map((suggestion) => (
-              <button
-                key={suggestion.label}
-                className={
-                  "bg-border text-text rounded-full px-4 py-1.5 text-sm hover:bg-accent transition-colors focus:outline-none focus:ring-2 focus:ring-accent focus:ring-offset-2"
-                }
-                onClick={() => handleSuggestionClick(suggestion.label)}
-              >
-                {suggestion.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Input area */}
-        <div className="p-4 border-t border-border bg-background">
-          <div className="flex gap-2">
-            <input
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  if (e.shiftKey) {
-                    // Shift+Enter: new line (just add \n to input)
-                    setInput((prev) => prev + "\n");
-                  } else {
-                    // Enter: send
-                    e.preventDefault();
-                    handleSend();
-                  }
-                }
-              }}
-              placeholder="Ask about the weather..."
-              className="flex-1 bg-border border rounded-l-lg padding py-2 px-3 focus:outline-none focus:border-acent"
-              disabled={isLoading}
-            />
-            <button
-              onClick={handleSend}
-              className="bg-accent text-white text-sm font-medium rounded-r-lg px-4 py-2 hover:opacity-90 transition-opacity"
-              disabled={!input.trim() || isLoading}
-            >
-              Send
-            </button>
-          </div>
-        </div>
+        <form className="chat-input-form" onSubmit={handleSubmit}>
+          <textarea
+            className="chat-input"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder={`Ask about the weather in ${location.name}…`}
+            rows={1}
+            disabled={isLoading}
+          />
+          <button
+            type="submit"
+            className="chat-send"
+            disabled={!input.trim() || isLoading}
+            aria-label="Send message"
+          >
+            <SendIcon size={18} />
+            <span>Send</span>
+          </button>
+        </form>
+        <p className="chat-input-hint">
+          Press <kbd>Enter</kbd> to send · <kbd>Shift</kbd> + <kbd>Enter</kbd> for
+          a new line
+        </p>
       </div>
-    </section>
+    </div>
   );
 }
