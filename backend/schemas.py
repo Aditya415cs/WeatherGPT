@@ -7,7 +7,7 @@ the intent and the structured decision support sections.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, time
 from typing import List, Optional
 
 from pydantic import BaseModel, Field, field_validator
@@ -49,6 +49,21 @@ def _validate_iso_date(value: Optional[str]) -> Optional[str]:
     return value
 
 
+def _validate_clock_time(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        parsed = time.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("departure_time must use HH:MM (24-hour) format") from exc
+    if parsed.second or parsed.microsecond:
+        raise ValueError("departure_time must not include seconds")
+    return parsed.strftime("%H:%M")
+
+
 class ChatRequest(BaseModel):
     message: str = Field(description="User's current question")
     location_name: str = Field(default="", description="Selected city/location name")
@@ -69,6 +84,16 @@ class ChatRequest(BaseModel):
     destination: Optional[str] = Field(default=None, description="Travel destination")
     origin: Optional[str] = Field(default=None, description="Travel origin")
     travel_mode: Optional[str] = Field(default=None, description="car/flight/train/etc.")
+    vehicle: Optional[str] = Field(
+        default=None, description="Road vehicle: car, motorcycle or bus"
+    )
+    departure_time: Optional[str] = Field(
+        default=None, description="Local departure time, HH:MM (24-hour)"
+    )
+    travel_dates: List[str] = Field(
+        default_factory=list,
+        description="Optional comparison dates in YYYY-MM-DD format",
+    )
     activity: Optional[str] = Field(default=None, description="Outdoor activity")
     activity_date: Optional[str] = Field(default=None, description="YYYY-MM-DD")
 
@@ -95,6 +120,46 @@ class ChatRequest(BaseModel):
     def _dates_iso(cls, value: Optional[str]) -> Optional[str]:
         return _validate_iso_date(value)
 
+    @field_validator("departure_time")
+    @classmethod
+    def _clock_time(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_clock_time(value)
+
+    @field_validator("travel_dates")
+    @classmethod
+    def _comparison_dates(cls, value: List[str]) -> List[str]:
+        cleaned: List[str] = []
+        for item in value or []:
+            parsed = _validate_iso_date(item)
+            if parsed and parsed not in cleaned:
+                cleaned.append(parsed)
+        if len(cleaned) > 5:
+            raise ValueError("travel_dates supports at most 5 dates")
+        return cleaned
+
+    @field_validator("vehicle")
+    @classmethod
+    def _road_vehicle(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        key = value.strip().lower().replace("_", " ")
+        aliases = {
+            "car": "car",
+            "auto": "car",
+            "automobile": "car",
+            "motorcycle": "motorcycle",
+            "motorbike": "motorcycle",
+            "motor bike": "motorcycle",
+            "two wheeler": "motorcycle",
+            "bus": "bus",
+            "coach": "bus",
+        }
+        if not key:
+            return None
+        if key not in aliases:
+            raise ValueError("vehicle must be car, motorcycle or bus")
+        return aliases[key]
+
 
 # --- Structured analysis models ---
 
@@ -118,6 +183,124 @@ class RiskItem(BaseModel):
         return value
 
 
+# --- Road-travel models ---
+#
+# These are additive. The existing destination-only travel response keeps the
+# same shape; a road request simply also populates ``structured.route``.
+
+class RoutePlace(BaseModel):
+    name: str = ""
+    display_name: str = ""
+    # Missing/ungrounded endpoints may carry a name without coordinates. Route
+    # coordinates are never fabricated for an unresolved place.
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    country: str = ""
+    admin1: str = ""
+
+
+class RouteWaypoint(BaseModel):
+    index: int
+    label: str
+    role: str = Field(default="sample", description="origin | sample | destination")
+    latitude: float
+    longitude: float
+    distance_from_origin_km: float
+    arrival_local: Optional[str] = Field(
+        default=None, description="Estimated local arrival, YYYY-MM-DDTHH:MM"
+    )
+    weather_status: str = Field(
+        default="available",
+        description="available | unavailable | outside_horizon | after_route_window",
+    )
+    condition: Optional[str] = None
+    temperature: Optional[float] = None
+    precipitation_probability: Optional[float] = None
+    precipitation_mm: Optional[float] = None
+    wind_speed: Optional[float] = None
+    wind_gust: Optional[float] = None
+    weathercode: Optional[int] = None
+    risk_level: str = "info"
+    risk_titles: List[str] = Field(default_factory=list)
+
+
+class RouteSegment(BaseModel):
+    index: int
+    start_label: str
+    end_label: str
+    distance_km: float
+    travel_minutes: Optional[int] = None
+    start_local: Optional[str] = None
+    end_local: Optional[str] = None
+    weather_status: str = "available"
+    condition: Optional[str] = None
+    risk_level: str = "info"
+    risk_titles: List[str] = Field(default_factory=list)
+    evidence: List[EvidenceItem] = Field(default_factory=list)
+
+
+class DepartureWindow(BaseModel):
+    label: str
+    departure_local: str
+    arrival_local: Optional[str] = None
+    risk_level: str = "info"
+    risk_titles: List[str] = Field(default_factory=list)
+    available: bool = False
+    note: str = ""
+
+
+class RouteDateComparison(BaseModel):
+    date: str
+    label: str
+    status: str = Field(
+        default="forecast_backed",
+        description="forecast_backed | outside_horizon | no_data",
+    )
+    forecast_backed: bool = False
+    risk_level: str = "info"
+    departure_local: Optional[str] = None
+    arrival_local: Optional[str] = None
+    summary: str = ""
+    evidence: List[EvidenceItem] = Field(default_factory=list)
+
+
+class RoadRouteAnalysis(BaseModel):
+    status: str = Field(
+        default="ok",
+        description=(
+            "ok | partial | missing_places | geocoding_failed | ambiguous_place | "
+            "routing_failed | no_weather"
+        ),
+    )
+    provider: str = "OSRM / OpenStreetMap"
+    origin: Optional[RoutePlace] = None
+    destination: Optional[RoutePlace] = None
+    origin_candidates: List[RoutePlace] = Field(default_factory=list)
+    destination_candidates: List[RoutePlace] = Field(default_factory=list)
+    vehicle: str = "unspecified"
+    vehicle_label: str = "Vehicle not specified"
+    vehicle_note: str = ""
+    distance_km: Optional[float] = None
+    duration_minutes: Optional[int] = None
+    duration_is_estimate: bool = True
+    route_geometry: List[List[float]] = Field(
+        default_factory=list, description="Downsampled [latitude, longitude] pairs"
+    )
+    waypoints: List[RouteWaypoint] = Field(default_factory=list)
+    segments: List[RouteSegment] = Field(default_factory=list)
+    departure_local: Optional[str] = None
+    departure_assumption: str = ""
+    arrival_local: Optional[str] = None
+    suggested_window: Optional[DepartureWindow] = None
+    departure_windows: List[DepartureWindow] = Field(default_factory=list)
+    date_comparisons: List[RouteDateComparison] = Field(default_factory=list)
+    sampled_waypoint_count: int = 0
+    coverage_note: str = ""
+    horizon_note: str = ""
+    limitations: List[str] = Field(default_factory=list)
+    forecast_horizon_days: int = 16
+
+
 class StructuredAnalysis(BaseModel):
     assessment: str = Field(description="Qualified recommendation/assessment")
     evidence: List[EvidenceItem] = Field(default_factory=list)
@@ -131,6 +314,9 @@ class StructuredAnalysis(BaseModel):
     )
     thresholds_note: str = Field(
         default="", description="Note that risk thresholds are screening rules"
+    )
+    route: Optional[RoadRouteAnalysis] = Field(
+        default=None, description="Present for road-travel requests only"
     )
 
 

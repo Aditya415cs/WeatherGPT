@@ -17,6 +17,11 @@ assistant.
 - 7-day forecast with daily low/high temperature ranges
 - Weather decision assistant for five intents: general weather, agriculture,
   travel, outdoor activities and weather risks
+- Road-travel intelligence for cars, motorcycles and buses: origin/destination
+  extraction, OSRM/OpenStreetMap routing, adaptive sampled waypoints, travel-window
+  weather, segment risk, suggested departure windows and date comparisons
+- Inline SVG route map showing the real sampled road geometry, origin/destination
+  and sampled weather points (no new map dependency)
 - Every answer is grounded in the selected location's live current/hourly/daily
   forecast. The assistant returns a short narrative plus a structured card with
   the assessment, forecast evidence, risks, precautions, follow-up questions and
@@ -37,6 +42,9 @@ WeatherGPT/
 │   ├── schemas.py          # request/response + structured-analysis models
 │   ├── intents.py          # intent classification, dates, slot extraction
 │   ├── assistant.py        # per-intent analysis, Groq narration, fallback
+│   ├── routing_service.py  # geocoding, OSRM route, adaptive waypoint sampling
+│   ├── road_travel.py      # travel windows, segment/date analysis, horizon checks
+│   ├── road_rules.py       # vehicle-aware non-numeric road precautions
 │   ├── crops.py            # crop-requirement profiles
 │   ├── weather_rules.py    # hazard thresholds + activity precautions
 │   ├── weather_service.py  # Open-Meteo fetch, cache, bundle, mapping
@@ -115,14 +123,43 @@ not invent measurements.
 | --- | --- |
 | `general_weather` | Current conditions and a short daily outlook |
 | `agriculture` | Screens a supported crop (rice, wheat, maize, tomato, potato) against rainfall, temperature and dry-spell thresholds |
-| `travel` | Day-by-day destination weather risk comparison for the requested dates |
+| `travel` | Road-route weather for cars, motorcycles and buses when an origin/destination route is requested; otherwise the original destination-only forecast comparison |
 | `activity` | Screens an outdoor activity against rain, wind, heat, cold and other hazards |
 | `weather_risk` | Lists which configured hazard thresholds were triggered and why |
 
+### Road travel
+
+Road questions such as “Is it safe to drive from Bengaluru to Mysuru tomorrow?”,
+“What is the best time to leave?” and “Compare tomorrow with the day after” use a
+separate road-travel path:
+
+1. Geocode the origin and destination through Open-Meteo, returning explicit
+   candidates instead of guessing when a name is ambiguous.
+2. Fetch a real OSRM road route and sample a small number of representative
+   waypoints. Sampling is adaptive to route length and capped by
+   `ROAD_MAX_WAYPOINTS`; these are spot checks, not continuous route coverage.
+3. Fetch Open-Meteo weather at those sampled points and evaluate the estimated
+   travel window, including rain, precipitation probability, wind/gusts and
+   thunderstorm indicators.
+4. Compare route segments and requested dates, screen two-hour departure windows,
+   and return the route map, segment forecast, precautions and limitations.
+
+Vehicle choice changes the practical precautions only. The public OSRM demo uses
+a standard driving profile and does **not** distinguish car, motorcycle and bus.
+Vehicle-specific restrictions, clearances and timing accuracy are not verified.
+
 Important limits:
 
-- The selected dashboard location is the destination. Travel answers cover that
-  location only; route, waypoints, origin and transport mode are not analysed.
+- A selected dashboard location may fill one explicitly missing route endpoint,
+  but the assumption is always disclosed and a follow-up asks you to confirm it.
+- The assistant never silently assumes an 08:00 departure. If no time is given it
+  screens hourly departure windows and labels any time used for displayed
+  waypoint arrivals.
+- Forecasts are used only for dates returned by Open-Meteo. Dates outside the
+  available horizon are marked unavailable; nothing is extrapolated.
+- Road answers are weather-based screening, not a road-safety guarantee. Traffic,
+  closures, landslides, accidents, road-surface conditions and official emergency
+  warnings are not included unless separately integrated.
 - Agriculture is a weather-based screening aid. Soil, variety, irrigation and
   management also matter; the assistant never claims weather alone determines
   suitability and never invents soil properties.
@@ -154,14 +191,23 @@ Important limits:
   "crop": "rice",
   "sowing_date": "2026-06-15",
   "soil_type": "loam",
-  "irrigation": "drip"
+  "irrigation": "drip",
+  "vehicle": "car",
+  "departure_time": "06:30",
+  "travel_dates": ["2026-12-07", "2026-12-08"]
 }
 ```
 
+`vehicle` accepts `car`, `motorcycle` or `bus`; `departure_time` is 24-hour
+`HH:MM`; `travel_dates` accepts up to five ISO dates for comparison. These are
+optional because the assistant also extracts them from the message and history.
+
 The response keeps `response` and `context` for compatibility, and adds
 `intent`, `intent_label`, `confidence`, `structured`, `degraded`, `location` and
-`notes`. When the LLM is unavailable, `response` is the deterministic assessment
-and `degraded` is `true`.
+`notes`. Road requests additionally populate `structured.route` with endpoints,
+route geometry, sampled waypoints, segments, departure windows, date comparisons
+and explicit coverage/horizon limits. When the LLM is unavailable, `response` is
+the deterministic assessment and `degraded` is `true`.
 
 ## Checks
 

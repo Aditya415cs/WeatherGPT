@@ -29,6 +29,7 @@ from schemas import (
     ChatResponse,
     EvidenceItem,
     RiskItem,
+    RoadRouteAnalysis,
     StructuredAnalysis,
 )
 from weather_rules import (
@@ -42,6 +43,7 @@ from weather_rules import (
     worst_level,
 )
 from weather_service import fetch_weather_bundle
+from road_travel import analyze_road_travel
 
 OFFICIAL_ALERTS_NOTE = (
     "No verified official weather-alert source is integrated. Open-Meteo forecast "
@@ -66,6 +68,7 @@ class Analysis:
     llm_data: str = ""
     fallback: str = ""
     notes: List[str] = field(default_factory=list)
+    route: Optional[RoadRouteAnalysis] = None
 
 
 # ---------------------------------------------------------------------------
@@ -1222,6 +1225,22 @@ def _merge_request_slots(slots: Slots, request: ChatRequest, intent: str) -> Non
         slots.origin = request.origin.strip()
     if request.travel_mode:
         slots.travel_mode = request.travel_mode.strip()
+    if request.vehicle:
+        slots.vehicle = request.vehicle
+    if request.departure_time:
+        slots.departure_time = request.departure_time
+        slots.departure_explicit = True
+        slots.departure_note = "Departure time supplied by the user."
+    if request.travel_dates:
+        parsed_dates: List[DateRange] = []
+        for value in request.travel_dates:
+            parsed = parse_iso_range(value, value)
+            if parsed:
+                parsed_dates.append(parsed)
+        if parsed_dates:
+            slots.travel_dates = parsed_dates
+            slots.compare_dates = len(parsed_dates) >= 2
+            slots.date_range = parsed_dates[0]
     if request.activity:
         slots.activity, slots.activity_label = _canonical_activity(request.activity)
 
@@ -1243,7 +1262,28 @@ def _merge_request_slots(slots: Slots, request: ChatRequest, intent: str) -> Non
 # LLM narration
 # ---------------------------------------------------------------------------
 
-def _system_prompt(intent: str) -> str:
+def _is_road_travel(intent: str, slots: Slots) -> bool:
+    if intent != "travel":
+        return False
+    if (slots.travel_mode or "").lower() in {"flight", "train"}:
+        return False
+    if slots.road_requested:
+        return True
+    if (slots.vehicle or "").lower() in {"car", "motorcycle", "bus"}:
+        return True
+    return bool(slots.origin and slots.destination)
+
+
+def _road_location_label(request: ChatRequest, route: Optional[RoadRouteAnalysis]) -> str:
+    if route and route.origin and route.destination:
+        origin = route.origin.display_name or route.origin.name
+        destination = route.destination.display_name or route.destination.name
+        if origin and destination:
+            return f"{origin} → {destination}"
+    return _location_label(request, None)
+
+
+def _system_prompt(intent: str, road: bool = False) -> str:
     base = (
         "You are WeatherGPT, a weather-focused decision assistant. Use ONLY the supplied "
         "weather analysis. Never invent forecast values, official alerts, soil properties, "
@@ -1260,6 +1300,16 @@ def _system_prompt(intent: str) -> str:
             "where relevant. Do not give variety-specific or pesticide advice."
         )
     if intent == "travel":
+        if road:
+            return base + (
+                " This is road-travel weather screening based on sampled route points, not "
+                "continuous route coverage. Say 'lower risk', never 'safe'. Do not claim "
+                "traffic, road closures, landslides, accidents, road-surface conditions or "
+                "official warnings are included. State that OSRM duration is an estimate and "
+                "that vehicle-specific restrictions/timing are not verified. If the analysis "
+                "compared departure windows, present the suggested window as screening-based. "
+                "Recommend checking official local weather and road updates."
+            )
         return base + (
             " Do not guarantee safety. Say 'lower risk', never 'safe'. State that the analysis "
             "covers the destination only, not the route, and recommend checking official local "
@@ -1329,7 +1379,9 @@ async def _narrate(
             "this is the data-based assessment.)"
         ), True
 
-    system_prompt = _system_prompt(intent_res.intent)
+    system_prompt = _system_prompt(
+        intent_res.intent, road=analysis.route is not None
+    )
     messages = _build_messages(request, intent_res, analysis, location)
     try:
         text = await call_llm(system_prompt, messages)
@@ -1362,6 +1414,141 @@ async def analyze_chat(request: ChatRequest) -> ChatResponse:
     intent_res = classify_intent(request.message, user_history)
     slots = extract_slots(request.message, history)
     _merge_request_slots(slots, request, intent_res.intent)
+
+    if _is_road_travel(intent_res.intent, slots):
+        selected_location = _location_label(request, None)
+        try:
+            road_result = await analyze_road_travel(request, slots)
+            analysis = Analysis(
+                intent="travel",
+                assessment=road_result.assessment,
+                evidence=road_result.evidence,
+                risks=road_result.risks,
+                precautions=road_result.precautions,
+                missing_info=road_result.missing_info,
+                followups=road_result.followups,
+                data_scope=road_result.data_scope,
+                official_alerts=road_result.official_alerts,
+                thresholds_note=road_result.thresholds_note,
+                llm_data=road_result.llm_data,
+                fallback=road_result.fallback,
+                route=road_result.route,
+            )
+        except Exception as exc:  # noqa: BLE001 - never fail the chat endpoint
+            analysis = _unavailable_analysis(
+                request,
+                "travel",
+                selected_location,
+                _friendly_error(exc),
+            )
+            analysis.assessment = (
+                "I could not complete the road-route analysis right now ("
+                + _friendly_error(exc)
+                + "). I have not invented a route, travel time or weather values. "
+                "Please retry shortly."
+            )
+            analysis.fallback = analysis.assessment
+            analysis.data_scope = "No road route or route weather was analysed."
+
+        route = analysis.route
+        location = _road_location_label(request, route)
+        has_weather = bool(
+            route
+            and route.status in {"ok", "partial"}
+            and any(
+                waypoint.weather_status == "available" for waypoint in route.waypoints
+            )
+        )
+        if has_weather:
+            narrative, llm_degraded = await _narrate(
+                request, intent_res, analysis, location, has_weather=True
+            )
+        else:
+            narrative, llm_degraded = analysis.fallback, True
+        degraded = llm_degraded or not has_weather
+        structured = StructuredAnalysis(
+            assessment=analysis.assessment,
+            evidence=analysis.evidence,
+            risks=analysis.risks,
+            precautions=analysis.precautions,
+            missing_info=analysis.missing_info,
+            followups=analysis.followups,
+            data_scope=analysis.data_scope,
+            official_alerts=analysis.official_alerts,
+            thresholds_note=analysis.thresholds_note,
+            route=route,
+        )
+        notes: List[str] = []
+        if route and route.horizon_note:
+            notes.append(route.horizon_note)
+        if route and route.status not in {"ok", "partial"}:
+            notes.append(f"Road route status: {route.status}.")
+        if (
+            route
+            and route.origin
+            and route.origin.latitude is not None
+            and route.origin.longitude is not None
+        ):
+            route_latitude = route.origin.latitude
+            route_longitude = route.origin.longitude
+        else:
+            route_latitude = request.latitude
+            route_longitude = request.longitude
+        return ChatResponse(
+            response=narrative,
+            context={
+                "latitude": request.latitude,
+                "longitude": request.longitude,
+                "location_name": request.location_name or location,
+                "route_label": location,
+                "model": GROQ_MODEL,
+                "intent": intent_res.intent,
+                "intent_confidence": intent_res.confidence,
+                "intent_inherited": intent_res.inherited,
+                "travel_type": "road",
+                "route_provider": route.provider if route else "",
+                "route_status": route.status if route else "analysis_failed",
+                "origin": (
+                    route.origin.display_name or route.origin.name
+                    if route and route.origin
+                    else None
+                ),
+                "destination": (
+                    route.destination.display_name or route.destination.name
+                    if route and route.destination
+                    else None
+                ),
+                "vehicle": route.vehicle if route else (slots.vehicle or "unspecified"),
+                "route_distance_km": route.distance_km if route else None,
+                "route_duration_minutes": route.duration_minutes if route else None,
+                "departure_time": route.departure_local if route else None,
+                "suggested_departure_window": (
+                    route.suggested_window.label
+                    if route and route.suggested_window
+                    else None
+                ),
+                "forecast_horizon_days": (
+                    route.forecast_horizon_days if route else 0
+                ),
+                "sampled_waypoints": route.sampled_waypoint_count if route else 0,
+                "weather_available": has_weather,
+                "weather_error": None,
+                "timezone": None,
+                "fetched_at": None,
+                "forecast_days": route.forecast_horizon_days if route else 0,
+            },
+            intent=intent_res.intent,
+            intent_label="Road travel",
+            confidence=intent_res.confidence,
+            structured=structured,
+            degraded=degraded,
+            location={
+                "name": location,
+                "latitude": route_latitude,
+                "longitude": route_longitude,
+            },
+            notes=notes,
+        )
 
     has_location = not (
         abs(request.latitude) < 1e-9 and abs(request.longitude) < 1e-9
@@ -1428,6 +1615,7 @@ async def analyze_chat(request: ChatRequest) -> ChatResponse:
         data_scope=analysis.data_scope,
         official_alerts=analysis.official_alerts,
         thresholds_note=analysis.thresholds_note,
+        route=analysis.route,
     )
 
     notes: List[str] = []

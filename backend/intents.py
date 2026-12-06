@@ -75,6 +75,14 @@ class Slots:
     origin: Optional[str] = None
     travel_mode: Optional[str] = None
     travel_requested: bool = False
+    road_requested: bool = False
+    vehicle: Optional[str] = None
+    departure_time: Optional[str] = None
+    departure_explicit: bool = False
+    departure_note: str = ""
+    travel_dates: List[DateRange] = field(default_factory=list)
+    compare_dates: bool = False
+    compare_departures: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +102,15 @@ LEXICONS: dict[str, List[Tuple[str, float, str]]] = {
     ],
     "travel": [
         (r"\bsafe\s+to\s+travel\b", 5.0, "safe to travel"),
+        (r"\bsafe\s+to\s+drive\b", 5.5, "safe to drive"),
+        (r"\bis\s+it\s+safe\s+to\s+(?:drive|ride)\b", 5.0, "safe to drive/ride"),
+        (r"\bbest\s+time\s+to\s+(?:leave|depart|set\s+off)\b", 5.5, "best time to leave"),
+        (r"\bwhen\s+should\s+(?:i|we)\s+(?:leave|depart|set\s+off)\b", 5.0, "when to leave"),
+        (r"\bdeparture\s+windows?\b", 5.0, "departure window"),
+        (r"\b(?:compare|versus|vs\.?)\b.*\b(?:drive|route|travel|departure|tomorrow|day\s+after)\b", 4.0, "compare travel options"),
+        (r"\bdrive\s+from\b", 4.5, "drive from"),
+        (r"\bfrom\s+.+?\s+to\s+.+", 3.0, "origin to destination"),
+        (r"\b(?!how\b|what\b|when\b|where\b|which\b|who\b|why\b|is\b|it\b|should\b|can\b|do\b|does\b|will\b|the\b|a\b|an\b)[a-z][a-z.'-]{2,}(?:\s+[a-z][a-z.'-]{2,}){0,2}\s+to\s+(?!leave\b|depart\b|drive\b|travel\b|go\b)[a-z][a-z.'-]{2,}(?:\s+[a-z][a-z.'-]{2,}){0,2}\b", 2.5, "place to place"),
         (r"\bbest\s+day\s+(?:for|to)\s+travel\b", 5.0, "best day to travel"),
         (r"\bpostpone\s+(?:my\s+|the\s+)?trip\b", 5.0, "postpone trip"),
         (r"\bshould\s+i\s+travel\b", 4.0, "should I travel"),
@@ -408,6 +425,321 @@ def parse_iso_range(start_str: Optional[str], end_str: Optional[str]) -> Optiona
 
 
 # ---------------------------------------------------------------------------
+# Road-travel parsing
+# ---------------------------------------------------------------------------
+
+_ROAD_STOP_RE = (
+    r"(?:tomorrow|today|tonight|on|by|at|via|for|next|this|with|using|and|or|"
+    r"between|around|before|after|if|when|while|during|early|late|morning|"
+    r"afternoon|evening|night|depart(?:ing|ure)?|leav(?:e|ing)|return(?:ing)?|"
+    r"back|please|safely|safety|leave|depart|start|drive|driving|travel|"
+    r"travelling|traveling|go|going|get|set|take|avoid|check|compare|know|see)"
+)
+
+_ROAD_BAD_PLACE_WORDS = {
+    "safe", "safely", "drive", "driving", "drove", "route", "road", "travel",
+    "travelling", "traveling", "trip", "journey", "best", "time", "leave",
+    "leaving", "depart", "departing", "compare", "weather", "forecast", "what",
+    "when", "where", "which", "should", "could", "would", "is", "it", "my",
+    "the", "a", "an", "and", "or", "to", "from", "day", "after", "before",
+    "tomorrow", "today", "tonight", "morning", "afternoon", "evening", "night",
+}
+
+
+def _clean_place(value: str) -> Optional[str]:
+    candidate = re.sub(r"\s+", " ", (value or "").strip(" .,;:!?")).strip()
+    candidate = re.sub(r"^(?:the|my|our)\s+", "", candidate, flags=re.I).strip()
+    if not candidate or len(candidate) > 80:
+        return None
+    lower = candidate.lower()
+    if lower in _STOP_PLACES:
+        return None
+    words = re.findall(r"[a-z0-9']+", lower)
+    if not words or any(word in _ROAD_BAD_PLACE_WORDS for word in words):
+        return None
+    return candidate
+
+
+def detect_road_places(text: str) -> Tuple[Optional[str], Optional[str]]:
+    """Extract origin/destination from road-style phrasing, including lowercase text."""
+    if not text:
+        return None, None
+    raw = text.strip()
+
+    # Strongest form: "from X to Y".
+    m = re.search(
+        rf"\bfrom\s+(.+?)\s+(?:to|towards?)\s+(.+?)(?=\s+{_ROAD_STOP_RE}\b|[,.;!?]|$)",
+        raw,
+        re.I,
+    )
+    if m:
+        origin = _clean_place(m.group(1))
+        destination = _clean_place(m.group(2))
+        if origin and destination:
+            return origin, destination
+
+    # Road verb with a destination: "drive to Mysuru".
+    m = re.search(
+        rf"\b(?:drive|driving|ride|riding|travel|travelling|traveling|commute|go|going)\s+"
+        rf"(?:from\s+.+?\s+)?(?:to|towards?)\s+(.+?)(?=\s+{_ROAD_STOP_RE}\b|[,.;!?]|$)",
+        raw,
+        re.I,
+    )
+    if m:
+        destination = _clean_place(m.group(1))
+        if destination:
+            origin_m = re.search(
+                rf"\bfrom\s+(.+?)(?=\s+{_ROAD_STOP_RE}\b|[,.;!?]|$)", raw, re.I
+            )
+            origin = _clean_place(origin_m.group(1)) if origin_m else None
+            return origin, destination
+
+    # "from X" on its own.
+    m = re.search(
+        rf"\bfrom\s+(.+?)(?=\s+{_ROAD_STOP_RE}\b|[,.;!?]|$)", raw, re.I
+    )
+    if m:
+        origin = _clean_place(m.group(1))
+        if origin:
+            return origin, None
+
+    # Plain "X to Y" (validate both sides to avoid "safe to drive").
+    for m in re.finditer(
+        rf"\b([A-Za-z][A-Za-z0-9 .'\-]{{1,60}}?)\s+to\s+"
+        rf"([A-Za-z][A-Za-z0-9 .'\-]{{1,60}}?)(?=\s+{_ROAD_STOP_RE}\b|[,.;!?]|$)",
+        raw,
+        re.I,
+    ):
+        origin = _clean_place(m.group(1))
+        destination = _clean_place(m.group(2))
+        if origin and destination:
+            return origin, destination
+
+    # Last resort: "to Y" in an explicitly road-ish message.
+    if re.search(r"\b(?:drive|driving|ride|riding|road|route|commute)\b", raw, re.I):
+        m = re.search(
+            rf"\b(?:to|towards?)\s+(.+?)(?=\s+{_ROAD_STOP_RE}\b|[,.;!?]|$)",
+            raw,
+            re.I,
+        )
+        if m:
+            destination = _clean_place(m.group(1))
+            if destination:
+                return None, destination
+
+    return None, None
+
+
+def detect_road_vehicle(text: str) -> Optional[str]:
+    """Return an explicitly supplied road vehicle; never infer one from 'drive'."""
+    lower = normalize(text)
+    if re.search(r"\b(motorcycle|motorbike|motor\s+bike|two[\s-]?wheeler|scooter)\b", lower):
+        return "motorcycle"
+    if re.search(r"\b(bus|coach)\b", lower):
+        return "bus"
+    if re.search(r"\b(car|automobile|suv|sedan|hatchback|taxi|cab)\b", lower):
+        return "car"
+    return None
+
+
+def detect_road_requested(text: str) -> bool:
+    lower = normalize(text)
+    if re.search(r"\b(flight|flying|plane|air\s+travel|train|rail)\b", lower):
+        return False
+    if re.search(
+        r"\b(drive|driving|drove|road\s+trip|road\s+travel|route|waypoint|"
+        r"commute|by\s+road|from\s+.+?\s+to\s+.+)\b",
+        lower,
+    ):
+        return True
+    if re.search(
+        r"\b(?!how\b|what\b|when\b|where\b|which\b|who\b|why\b|is\b|it\b|"
+        r"should\b|can\b|do\b|does\b|will\b|the\b|a\b|an\b|safe\b|best\b|time\b|"
+        r"travel\b|travelling\b|traveling\b|go\b|going\b|drive\b|driving\b|ride\b|"
+        r"riding\b|commute\b|to\b|and\b|or\b|with\b|for\b|from\b)"
+        r"[a-z][a-z.'-]{2,}(?:\s+[a-z][a-z.'-]{2,}){0,2}\s+to\s+"
+        r"(?!leave\b|depart\b|drive\b|travel\b|go\b)"
+        r"[a-z][a-z.'-]{2,}(?:\s+[a-z][a-z.'-]{2,}){0,2}\b",
+        lower,
+    ):
+        return True
+    if re.search(
+        r"\b(best\s+time\s+to\s+(?:leave|depart|set\s+off)|"
+        r"when\s+should\s+(?:i|we)\s+(?:leave|depart|set\s+off)|departure\s+windows?)\b",
+        lower,
+    ):
+        return True
+    return False
+
+
+def detect_compare_departures(text: str) -> bool:
+    lower = normalize(text)
+    return bool(
+        re.search(
+            r"\b(best\s+time\s+to\s+(?:leave|depart|set\s+off)|"
+            r"when\s+should\s+(?:i|we)\s+(?:leave|depart|set\s+off)|"
+            r"compare\s+(?:departure|leave|travel)\s+times?|departure\s+windows?)\b",
+            lower,
+        )
+    )
+
+
+def _clock_value(hour: int, minute: int, meridiem: Optional[str]) -> Optional[str]:
+    if not (0 <= minute <= 59):
+        return None
+    meridiem = (meridiem or "").lower().replace(".", "")
+    if meridiem:
+        if not (1 <= hour <= 12):
+            return None
+        if meridiem == "am":
+            hour = 0 if hour == 12 else hour
+        else:
+            hour = 12 if hour == 12 else hour + 12
+    if not (0 <= hour <= 23):
+        return None
+    return f"{hour:02d}:{minute:02d}"
+
+
+def detect_departure(text: str) -> Tuple[Optional[str], bool, str]:
+    """Return (HH:MM, explicit_numeric, disclosure_note).
+
+    Vague words such as "morning" are converted to a labelled planning estimate,
+    never a silent assumption. No time is invented when the message is silent.
+    """
+    lower = normalize(text)
+    if not lower:
+        return None, False, ""
+
+    time_pattern = re.search(
+        r"\b(?:at|by|around|about|depart(?:ing)?|leave|leaving|start(?:ing)?|"
+        r"set\s+off)\s+(?:at\s+|around\s+|about\s+)?"
+        r"(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?\b"
+        r"(?!\s*(?:days?|day|hours?|hrs?|km|kilomet(?:er|re)s?|people|passengers)\b)",
+        lower,
+    )
+    if not time_pattern:
+        time_pattern = re.search(
+            r"\b(\d{1,2}):(\d{2})\s*(a\.?m\.?|p\.?m\.?)?\b", lower
+        )
+    if time_pattern:
+        hour = int(time_pattern.group(1))
+        minute = int(time_pattern.group(2) or 0)
+        value = _clock_value(hour, minute, time_pattern.group(3))
+        if value:
+            return value, True, ""
+
+    vague = re.search(
+        r"\b(?:in\s+the\s+|early\s+|late\s+)?(morning|afternoon|evening|night)\b",
+        lower,
+    )
+    if vague:
+        defaults = {
+            "morning": ("08:00", "Morning was supplied; this uses 08:00 as a clearly labelled planning estimate."),
+            "afternoon": ("14:00", "Afternoon was supplied; this uses 14:00 as a clearly labelled planning estimate."),
+            "evening": ("18:00", "Evening was supplied; this uses 18:00 as a clearly labelled planning estimate."),
+            "night": ("21:00", "Night was supplied; this uses 21:00 as a clearly labelled planning estimate."),
+        }
+        value, note = defaults[vague.group(1)]
+        return value, False, note
+
+    return None, False, ""
+
+
+def find_date_mentions(text: str, today: Optional[date] = None) -> List[date]:
+    """Extract individual date mentions for comparisons, preserving order.
+
+    Unlike ``find_date_range`` this keeps "tomorrow and Friday" as two dates
+    rather than treating them as a range.
+    """
+    today = today or date.today()
+    raw = text or ""
+    lower = normalize(raw)
+    spans: List[Tuple[int, int, date]] = []
+
+    def add(start: int, end: int, value: Optional[date]) -> None:
+        if not value:
+            return
+        for existing_start, existing_end, _ in spans:
+            if start < existing_end and end > existing_start:
+                return
+        spans.append((start, end, value))
+
+    for m in re.finditer(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b", raw):
+        value = _safe_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        add(m.start(), m.end(), value)
+
+    for m in re.finditer(
+        rf"\b{_MONTH_RE}\s+(\d{{1,2}})(?:st|nd|rd|th)?\b", lower
+    ):
+        month = _MONTHS[m.group(1)[:3]]
+        day = int(m.group(2))
+        for year in (today.year, today.year + 1):
+            value = _safe_date(year, month, day)
+            if value and value >= today - timedelta(days=30):
+                add(m.start(), m.end(), value)
+                break
+
+    for m in re.finditer(
+        rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?{_MONTH_RE}\b", lower
+    ):
+        month = _MONTHS[m.group(2)[:3]]
+        day = int(m.group(1))
+        for year in (today.year, today.year + 1):
+            value = _safe_date(year, month, day)
+            if value and value >= today - timedelta(days=30):
+                add(m.start(), m.end(), value)
+                break
+
+    for m in re.finditer(r"\bday\s+after\s+tomorrow\b", lower):
+        add(m.start(), m.end(), today + timedelta(days=2))
+    for m in re.finditer(r"\b(?:the\s+)?day\s+after\b(?!\s+tomorrow)", lower):
+        add(m.start(), m.end(), today + timedelta(days=2))
+    for m in re.finditer(r"\btomorrow\b", lower):
+        add(m.start(), m.end(), today + timedelta(days=1))
+    for m in re.finditer(r"\b(today|tonight|this\s+afternoon|this\s+evening)\b", lower):
+        add(m.start(), m.end(), today)
+
+    if not re.search(r"\bweekend\b", lower):
+        for m in re.finditer(rf"\b(?:(next|this)\s+)?{_WEEKDAY_RE}\b", lower):
+            target = _WEEKDAYS[m.group(2)]
+            diff = (target - today.weekday()) % 7
+            value = today + timedelta(days=diff)
+            if m.group(1) == "next" and diff == 0:
+                value = today + timedelta(days=7)
+            add(m.start(), m.end(), value)
+
+    spans.sort(key=lambda item: item[0])
+    ordered: List[date] = []
+    seen: set[date] = set()
+    for _, _, value in spans:
+        if value not in seen:
+            seen.add(value)
+            ordered.append(value)
+    return ordered
+
+
+def find_comparison_dates(
+    text: str, today: Optional[date] = None
+) -> List[DateRange]:
+    """Return date-by-date comparisons only when the user asks to compare."""
+    lower = normalize(text)
+    today = today or date.today()
+    if not re.search(
+        r"\b(compare|comparison|versus|vs\.?|difference|better|rather|which|"
+        r"and|or|with|than|between)\b",
+        lower,
+    ):
+        return []
+    mentions = find_date_mentions(text, today=today)
+    if len(mentions) < 2:
+        return []
+    return [
+        _make_range(value, value, _label_for(value, value), True, today)
+        for value in mentions
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Slot extraction
 # ---------------------------------------------------------------------------
 
@@ -629,6 +961,61 @@ def extract_slots(
             if mode:
                 slots.travel_mode = mode
                 break
+
+    # Road-specific slots are cumulative so follow-ups such as "tomorrow" or
+    # "what is the best time to leave?" retain the previous route.
+    slots.road_requested = any(detect_road_requested(t) for t in all_texts)
+    if slots.road_requested:
+        ordered_texts = [message] + list(reversed(user_texts))
+        for index, text in enumerate(ordered_texts):
+            origin, destination = detect_road_places(text)
+            if index == 0:
+                if destination:
+                    slots.destination = destination
+                if origin:
+                    slots.origin = origin
+            else:
+                if destination and not slots.destination:
+                    slots.destination = destination
+                if origin and not slots.origin:
+                    slots.origin = origin
+            if slots.origin and slots.destination:
+                break
+
+    slots.vehicle = detect_road_vehicle(message)
+    if not slots.vehicle:
+        for text in reversed(user_texts):
+            vehicle = detect_road_vehicle(text)
+            if vehicle:
+                slots.vehicle = vehicle
+                break
+
+    current_compare_departures = detect_compare_departures(message)
+    slots.compare_departures = current_compare_departures or any(
+        detect_compare_departures(text) for text in user_texts
+    )
+    if not current_compare_departures:
+        slots.departure_time, slots.departure_explicit, slots.departure_note = detect_departure(
+            message
+        )
+        if not slots.departure_time:
+            for text in reversed(user_texts):
+                value, explicit, note = detect_departure(text)
+                if value:
+                    slots.departure_time = value
+                    slots.departure_explicit = explicit
+                    slots.departure_note = note
+                    break
+
+    comparison_dates = find_comparison_dates(message, today=today)
+    if not comparison_dates and not find_date_mentions(message, today=today):
+        for text in reversed(user_texts):
+            found = find_comparison_dates(text, today=today)
+            if found:
+                comparison_dates = found
+                break
+    slots.travel_dates = comparison_dates
+    slots.compare_dates = len(comparison_dates) >= 2
 
     slots.travel_requested = any(
         re.search(r"\b(travel|trip|journey|flight|drive|vacation|holiday)\b", normalize(t))

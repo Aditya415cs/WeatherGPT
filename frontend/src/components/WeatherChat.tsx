@@ -11,17 +11,25 @@ import type {
   ChatHistoryMessage,
   ChatSession,
   ChatUIMessage,
+  DepartureWindow,
+  RoadRouteAnalysis,
+  RouteDateComparison,
+  RoutePlace,
+  RouteSegment,
+  RouteWaypoint,
   SelectedLocation,
   StructuredAnalysis,
 } from "../types";
 import {
   AlertIcon,
+  CarIcon,
   CheckIcon,
   InfoIcon,
   LeafIcon,
   MapPinIcon,
   PlaneIcon,
   RefreshIcon,
+  RouteIcon,
   SendIcon,
   ShieldIcon,
   SparklesIcon,
@@ -72,6 +80,8 @@ const CATEGORIES: Category[] = [
     Icon: PlaneIcon,
     questions: [
       "Is it safe to travel for the next 3 days?",
+      "Is it safe to drive from Bengaluru to Mysuru tomorrow?",
+      "Compare tomorrow with the day after for my drive.",
       "Which day is best for travel?",
       "Should I postpone my trip?",
       "What should I pack for a weekend trip?",
@@ -135,6 +145,371 @@ function normaliseIntent(intent?: string): string {
   return "general_weather";
 }
 
+// --- Road-travel presentation ----------------------------------------------
+
+const ROUTE_RISK_COLORS: Record<string, string> = {
+  high: "#fb7185",
+  moderate: "#fbbf24",
+  low: "#34d399",
+  info: "#38bdf8",
+};
+
+function routeRiskColor(level: string): string {
+  return ROUTE_RISK_COLORS[normaliseLevel(level)];
+}
+
+function formatRouteDateTime(value?: string | null): string {
+  if (!value) return "—";
+  const [datePart, timePart] = value.split("T");
+  if (!datePart) return value;
+  const parsed = new Date(`${datePart}T12:00:00`);
+  const dateLabel = Number.isNaN(parsed.getTime())
+    ? datePart
+    : parsed.toLocaleDateString(undefined, {
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+      });
+  return timePart ? `${dateLabel} · ${timePart.slice(0, 5)}` : dateLabel;
+}
+
+function formatRouteDistance(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return "—";
+  return `${value < 10 ? value.toFixed(1).replace(/\.0$/, "") : Math.round(value)} km`;
+}
+
+function formatRouteDuration(minutes: number | null): string {
+  if (minutes === null || !Number.isFinite(minutes)) return "—";
+  const whole = Math.max(0, Math.round(minutes));
+  const hours = Math.floor(whole / 60);
+  const rest = whole % 60;
+  if (!hours) return `${rest} min`;
+  return rest ? `${hours} h ${rest} min` : `${hours} h`;
+}
+
+function routeStatusLabel(status: string): string {
+  switch (status) {
+    case "ok":
+      return "Route ready";
+    case "partial":
+      return "Partial coverage";
+    case "missing_places":
+      return "Route details needed";
+    case "ambiguous_origin":
+    case "ambiguous_destination":
+      return "Clarify place";
+    case "routing_failed":
+      return "Route unavailable";
+    case "no_weather":
+      return "Forecast unavailable";
+    default:
+      return "Route status";
+  }
+}
+
+function placeName(place: RoutePlace | null, fallback: string): string {
+  if (!place) return fallback;
+  return place.display_name || place.name || fallback;
+}
+
+function RouteMap({ route }: { route: RoadRouteAnalysis }) {
+  const geometry = route.route_geometry.filter(
+    (point) =>
+      Array.isArray(point) &&
+      point.length >= 2 &&
+      Number.isFinite(point[0]) &&
+      Number.isFinite(point[1])
+  );
+  if (geometry.length < 2) return null;
+
+  const width = 640;
+  const height = 240;
+  const padding = 30;
+  const latitudes = geometry.map((point) => point[0]);
+  const longitudes = geometry.map((point) => point[1]);
+  const minLat = Math.min(...latitudes);
+  const maxLat = Math.max(...latitudes);
+  const minLon = Math.min(...longitudes);
+  const maxLon = Math.max(...longitudes);
+  const latSpan = maxLat - minLat;
+  const lonSpan = maxLon - minLon;
+
+  const project = (latitude: number, longitude: number): [number, number] => {
+    const x =
+      Math.abs(lonSpan) < 1e-9
+        ? width / 2
+        : padding + ((longitude - minLon) / lonSpan) * (width - padding * 2);
+    const y =
+      Math.abs(latSpan) < 1e-9
+        ? height / 2
+        : height -
+          padding -
+          ((latitude - minLat) / latSpan) * (height - padding * 2);
+    return [x, y];
+  };
+
+  const pathPoints = geometry
+    .map(([latitude, longitude]) => {
+      const [x, y] = project(latitude, longitude);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+
+  const originLabel = placeName(route.origin, "Origin");
+  const destinationLabel = placeName(route.destination, "Destination");
+
+  return (
+    <div className="route-map">
+      <svg
+        className="route-map-svg"
+        viewBox={`0 0 ${width} ${height}`}
+        role="img"
+        aria-label={`Sampled road route from ${originLabel} to ${destinationLabel}`}
+      >
+        <rect
+          className="route-map-bg"
+          x="0"
+          y="0"
+          width={width}
+          height={height}
+          rx="16"
+        />
+        <polyline className="route-map-path" points={pathPoints} />
+        {route.waypoints.map((waypoint: RouteWaypoint) => {
+          const [x, y] = project(waypoint.latitude, waypoint.longitude);
+          const isOrigin = waypoint.role === "origin";
+          const isDestination = waypoint.role === "destination";
+          const color = isOrigin
+            ? "#34d399"
+            : isDestination
+              ? "#60a5fa"
+              : routeRiskColor(waypoint.risk_level);
+          const condition =
+            waypoint.weather_status === "available"
+              ? waypoint.condition || "forecast available"
+              : "forecast unavailable";
+          return (
+            <g className="route-map-marker" key={`${waypoint.index}-${waypoint.label}`}>
+              <circle
+                cx={x}
+                cy={y}
+                r={isOrigin || isDestination ? 6.2 : 4.6}
+                fill={color}
+                stroke="#f8fafc"
+                strokeWidth={1.5}
+              />
+              <title>
+                {`${waypoint.label}: ${condition}; ${waypoint.risk_level} screening risk`}
+              </title>
+            </g>
+          );
+        })}
+      </svg>
+      <div className="route-map-legend" aria-hidden="true">
+        <span><i style={{ background: "#34d399" }} />Origin</span>
+        <span><i style={{ background: "#60a5fa" }} />Destination</span>
+        <span><i style={{ background: "#38bdf8" }} />Sampled point</span>
+        <span className="route-map-legend-note">Point colour = screening level</span>
+      </div>
+    </div>
+  );
+}
+
+function RoadTravelPanel({ route }: { route: RoadRouteAnalysis }) {
+  const originName = placeName(route.origin, "Origin not set");
+  const destinationName = placeName(route.destination, "Destination not set");
+  const needsHelp = route.status !== "ok" && route.status !== "partial";
+  const candidates = [...route.origin_candidates, ...route.destination_candidates];
+  const showComparisons =
+    route.date_comparisons.length > 1 ||
+    route.date_comparisons.some((item) => !item.forecast_backed);
+  const suggestedLabel = route.suggested_window?.label;
+  const statusLevel = needsHelp ? "info" : route.status === "partial" ? "moderate" : "low";
+
+  return (
+    <div className="route-panel" aria-label="Road route and sampled weather">
+      <div className="route-panel-head">
+        <span className="route-panel-icon">
+          <RouteIcon size={16} />
+        </span>
+        <span className="route-panel-title">Road route &amp; sampled weather</span>
+        <span className={`risk-badge risk-badge--${statusLevel}`}>
+          {routeStatusLabel(route.status)}
+        </span>
+      </div>
+
+      <div className="route-endpoints">
+        <span className="route-endpoint">
+          <i className="route-endpoint-dot route-endpoint-dot--origin" />
+          <span>{originName}</span>
+        </span>
+        <span className="route-arrow" aria-hidden="true">→</span>
+        <span className="route-endpoint">
+          <i className="route-endpoint-dot route-endpoint-dot--destination" />
+          <span>{destinationName}</span>
+        </span>
+      </div>
+
+      <div className="route-summary-grid">
+        <div className="route-summary-item">
+          <span>Vehicle</span>
+          <strong>
+            <CarIcon size={14} />
+            {route.vehicle_label}
+          </strong>
+        </div>
+        <div className="route-summary-item">
+          <span>Route estimate</span>
+          <strong>
+            {formatRouteDistance(route.distance_km)} · ~
+            {formatRouteDuration(route.duration_minutes)}
+          </strong>
+        </div>
+        <div className="route-summary-item">
+          <span>Departure</span>
+          <strong>{formatRouteDateTime(route.departure_local)}</strong>
+        </div>
+        <div className="route-summary-item">
+          <span>Lowest-risk window</span>
+          <strong>
+            {route.suggested_window
+              ? `${route.suggested_window.label} · ${route.suggested_window.risk_level}`
+              : "Not available"}
+          </strong>
+        </div>
+      </div>
+
+      <RouteMap route={route} />
+
+      {needsHelp && (
+        <div className="route-alert">
+          <AlertIcon size={16} />
+          <div>
+            <strong>{routeStatusLabel(route.status)}.</strong>{" "}
+            {route.limitations[0] || "Add the missing route details to continue."}
+            {candidates.length > 0 && (
+              <div className="route-candidates">
+                <span>Candidates:</span>{" "}
+                {candidates.map((candidate) => candidate.display_name).join(" · ")}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {route.departure_assumption && (
+        <p className="route-note">
+          <InfoIcon size={13} />
+          <span>{route.departure_assumption}</span>
+        </p>
+      )}
+
+      {route.coverage_note && (
+        <p className="route-note">
+          <InfoIcon size={13} />
+          <span>{route.coverage_note}</span>
+        </p>
+      )}
+
+      {showComparisons && (
+        <div className="route-subsection">
+          <h5 className="route-subtitle">Date comparison</h5>
+          <div className="route-compare-list">
+            {route.date_comparisons.map((item: RouteDateComparison) => {
+              const level = normaliseLevel(item.risk_level);
+              return (
+                <div className="route-compare-row" key={`${item.date}-${item.status}`}>
+                  <div className="route-compare-head">
+                    <span className="route-compare-date">{item.label}</span>
+                    <span
+                      className={`risk-badge risk-badge--${
+                        item.forecast_backed ? level : "info"
+                      }`}
+                    >
+                      {item.forecast_backed
+                        ? `${level} risk`
+                        : item.status.replace(/_/g, " ")}
+                    </span>
+                  </div>
+                  <p className="route-compare-summary">{item.summary}</p>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {route.departure_windows.length > 0 && (
+        <div className="route-subsection">
+          <h5 className="route-subtitle">Screened departure windows</h5>
+          <div className="route-window-list">
+            {route.departure_windows.map((window: DepartureWindow) => {
+              const level = normaliseLevel(window.risk_level);
+              const isSuggested = window.label === suggestedLabel;
+              return (
+                <div
+                  className={`route-window${isSuggested ? " is-suggested" : ""}`}
+                  key={window.label}
+                >
+                  <div className="route-window-head">
+                    <span className="route-window-label">
+                      {window.label}
+                      {isSuggested && <em>lowest risk</em>}
+                    </span>
+                    <span className={`risk-badge risk-badge--${level}`}>{level}</span>
+                  </div>
+                  {window.risk_titles.length > 0 && (
+                    <span className="route-window-detail">
+                      {window.risk_titles.join(" · ")}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <p className="route-window-footnote">
+            Two-hour screening windows; displayed waypoint times use the first hour.
+          </p>
+        </div>
+      )}
+
+      {route.segments.length > 0 && (
+        <div className="route-subsection">
+          <h5 className="route-subtitle">Sampled route segments</h5>
+          <div className="route-segment-list">
+            {route.segments.map((segment: RouteSegment) => {
+              const level = normaliseLevel(segment.risk_level);
+              return (
+                <div className="route-segment" key={segment.index}>
+                  <div className="route-segment-head">
+                    <span className="route-segment-title">
+                      {segment.start_label} <span aria-hidden="true">→</span>{" "}
+                      {segment.end_label}
+                    </span>
+                    <span className={`risk-badge risk-badge--${level}`}>{level}</span>
+                  </div>
+                  <div className="route-segment-meta">
+                    {formatRouteDistance(segment.distance_km)} · ~
+                    {formatRouteDuration(segment.travel_minutes)} ·{" "}
+                    {formatRouteDateTime(segment.end_local)}
+                  </div>
+                  <div className="route-segment-detail">
+                    {segment.weather_status === "available"
+                      ? segment.condition || "Forecast available"
+                      : "Forecast unavailable at this sampled point"}
+                    {segment.risk_titles.length > 0 &&
+                      ` · ${segment.risk_titles.join(" · ")}`}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface StructuredPanelProps {
   structured: StructuredAnalysis;
   intent?: string;
@@ -178,6 +553,8 @@ function StructuredPanel({
           {renderMessageText(structured.assessment)}
         </p>
       </div>
+
+      {structured.route && <RoadTravelPanel route={structured.route} />}
 
       {structured.evidence.length > 0 && (
         <div className="structured-block">

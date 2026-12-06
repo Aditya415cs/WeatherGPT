@@ -104,6 +104,114 @@ export interface RiskItem {
   detail: string;
 }
 
+/** A geocoded route endpoint or candidate. */
+export interface RoutePlace {
+  name: string;
+  display_name: string;
+  /** Null for an unresolved/missing endpoint; no coordinates are invented. */
+  latitude: number | null;
+  longitude: number | null;
+  country: string;
+  admin1: string;
+}
+
+/** One representative weather check along the road route. */
+export interface RouteWaypoint {
+  index: number;
+  label: string;
+  role: "origin" | "sample" | "destination" | string;
+  latitude: number;
+  longitude: number;
+  distance_from_origin_km: number;
+  arrival_local: string | null;
+  weather_status:
+    | "available"
+    | "unavailable"
+    | "outside_horizon"
+    | "no_data"
+    | "after_route_window"
+    | string;
+  condition: string | null;
+  temperature: number | null;
+  precipitation_probability: number | null;
+  precipitation_mm: number | null;
+  wind_speed: number | null;
+  wind_gust: number | null;
+  weathercode: number | null;
+  risk_level: "high" | "moderate" | "low" | "info" | string;
+  risk_titles: string[];
+}
+
+/** A leg between two sampled waypoints. */
+export interface RouteSegment {
+  index: number;
+  start_label: string;
+  end_label: string;
+  distance_km: number;
+  travel_minutes: number | null;
+  start_local: string | null;
+  end_local: string | null;
+  weather_status: string;
+  condition: string | null;
+  risk_level: "high" | "moderate" | "low" | "info" | string;
+  risk_titles: string[];
+  evidence: EvidenceItem[];
+}
+
+/** A screened two-hour departure option. */
+export interface DepartureWindow {
+  label: string;
+  departure_local: string;
+  arrival_local: string | null;
+  risk_level: "high" | "moderate" | "low" | "info" | string;
+  risk_titles: string[];
+  available: boolean;
+  note: string;
+}
+
+/** A forecast-backed or unavailable comparison date. */
+export interface RouteDateComparison {
+  date: string;
+  label: string;
+  status: "forecast_backed" | "outside_horizon" | "no_data" | string;
+  forecast_backed: boolean;
+  risk_level: "high" | "moderate" | "low" | "info" | string;
+  departure_local: string | null;
+  arrival_local: string | null;
+  summary: string;
+  evidence: EvidenceItem[];
+}
+
+/** Additive road-travel section returned by POST /api/chat. */
+export interface RoadRouteAnalysis {
+  status: string;
+  provider: string;
+  origin: RoutePlace | null;
+  destination: RoutePlace | null;
+  origin_candidates: RoutePlace[];
+  destination_candidates: RoutePlace[];
+  vehicle: "car" | "motorcycle" | "bus" | "unspecified" | string;
+  vehicle_label: string;
+  vehicle_note: string;
+  distance_km: number | null;
+  duration_minutes: number | null;
+  duration_is_estimate: boolean;
+  route_geometry: number[][];
+  waypoints: RouteWaypoint[];
+  segments: RouteSegment[];
+  departure_local: string | null;
+  departure_assumption: string;
+  arrival_local: string | null;
+  suggested_window: DepartureWindow | null;
+  departure_windows: DepartureWindow[];
+  date_comparisons: RouteDateComparison[];
+  sampled_waypoint_count: number;
+  coverage_note: string;
+  horizon_note: string;
+  limitations: string[];
+  forecast_horizon_days: number;
+}
+
 /** Structured decision-support sections from POST /api/chat. */
 export interface StructuredAnalysis {
   assessment: string;
@@ -115,6 +223,7 @@ export interface StructuredAnalysis {
   data_scope: string;
   official_alerts: string;
   thresholds_note: string;
+  route?: RoadRouteAnalysis | null;
 }
 
 /** Response from POST /api/chat. The original response/context fields remain. */

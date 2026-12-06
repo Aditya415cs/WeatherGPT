@@ -74,6 +74,10 @@ export interface ChatRequestPayload {
   latitude: number;
   longitude: number;
   history: ChatHistoryMessage[];
+  /** Optional road-travel slots; the backend also extracts these from text. */
+  vehicle?: "car" | "motorcycle" | "bus";
+  departure_time?: string;
+  travel_dates?: string[];
 }
 
 export async function sendChatMessage(

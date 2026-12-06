@@ -411,6 +411,29 @@ export function PlaneIcon({ size = 18, className }: IconProps) {
   );
 }
 
+export function CarIcon({ size = 18, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <path d="M4 16V11l2-5h12l2 5v5" />
+      <path d="M3 16h18v3H3z" />
+      <path d="M6.5 19v2M17.5 19v2" />
+      <circle cx="7.5" cy="16" r="1.4" />
+      <circle cx="16.5" cy="16" r="1.4" />
+      <path d="M4 11h16" />
+    </svg>
+  );
+}
+
+export function RouteIcon({ size = 18, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <circle cx="5" cy="18" r="2.5" />
+      <circle cx="19" cy="6" r="2.5" />
+      <path d="M7.5 18h3.2a3 3 0 0 0 0-6h2.6a3 3 0 0 0 0-6h3.2" />
+    </svg>
+  );
+}
+
 export function TrophyIcon({ size = 18, className }: IconProps) {
   return (
     <svg {...base(size, className)}>
