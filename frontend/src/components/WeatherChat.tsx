@@ -1,30 +1,104 @@
 import { useEffect, useRef, useState } from "react";
-import type { FormEvent, KeyboardEvent, ReactNode } from "react";
+import type {
+  Dispatch,
+  FormEvent,
+  KeyboardEvent,
+  ReactNode,
+  SetStateAction,
+} from "react";
 import { sendChatMessage } from "../api";
-import type { ChatHistoryMessage, SelectedLocation } from "../types";
+import type {
+  ChatHistoryMessage,
+  ChatSession,
+  ChatUIMessage,
+  SelectedLocation,
+  StructuredAnalysis,
+} from "../types";
 import {
   AlertIcon,
+  CheckIcon,
+  InfoIcon,
+  LeafIcon,
   MapPinIcon,
+  PlaneIcon,
   RefreshIcon,
   SendIcon,
+  ShieldIcon,
   SparklesIcon,
+  TrophyIcon,
 } from "./icons";
 
 interface WeatherChatProps {
   location: SelectedLocation;
+  session: ChatSession;
+  onSessionChange: Dispatch<SetStateAction<ChatSession>>;
 }
 
-interface Message {
-  id: number;
-  role: "user" | "assistant";
-  text: string;
+type CategoryId = "general" | "agriculture" | "travel" | "activities" | "risks";
+
+interface Category {
+  id: CategoryId;
+  label: string;
+  Icon: typeof SparklesIcon;
+  questions: string[];
 }
 
-const SUGGESTIONS = [
-  "What's the weather like right now?",
-  "Will it rain tomorrow?",
-  "How should I dress today?",
-  "What's the weekend forecast?",
+const CATEGORIES: Category[] = [
+  {
+    id: "general",
+    label: "General",
+    Icon: SparklesIcon,
+    questions: [
+      "What's the weather like right now?",
+      "Will it rain tomorrow?",
+      "What's the weekend forecast?",
+      "How should I dress today?",
+    ],
+  },
+  {
+    id: "agriculture",
+    label: "Agriculture",
+    Icon: LeafIcon,
+    questions: [
+      "Can I grow rice in my area?",
+      "Is this week suitable for sowing?",
+      "Will rainfall be sufficient for my crop?",
+      "Is it too cold for tomatoes this week?",
+    ],
+  },
+  {
+    id: "travel",
+    label: "Travel",
+    Icon: PlaneIcon,
+    questions: [
+      "Is it safe to travel for the next 3 days?",
+      "Which day is best for travel?",
+      "Should I postpone my trip?",
+      "What should I pack for a weekend trip?",
+    ],
+  },
+  {
+    id: "activities",
+    label: "Activities",
+    Icon: TrophyIcon,
+    questions: [
+      "Is it a good day for a picnic?",
+      "Can I go hiking this weekend?",
+      "Is it okay to do construction tomorrow?",
+      "Should I plan gardening today?",
+    ],
+  },
+  {
+    id: "risks",
+    label: "Weather risks",
+    Icon: ShieldIcon,
+    questions: [
+      "What are the weather risks this week?",
+      "Any heat or wind hazards coming?",
+      "Are there official weather alerts?",
+      "Is frost likely this week?",
+    ],
+  },
 ];
 
 let messageId = 0;
@@ -44,13 +118,178 @@ function renderMessageText(text: string): ReactNode {
   });
 }
 
-export function WeatherChat({ location }: WeatherChatProps) {
-  const [messages, setMessages] = useState<Message[]>([]);
+function normaliseLevel(level: string): "high" | "moderate" | "low" | "info" {
+  if (level === "high" || level === "moderate" || level === "low") return level;
+  return "info";
+}
+
+function normaliseIntent(intent?: string): string {
+  if (
+    intent === "agriculture" ||
+    intent === "travel" ||
+    intent === "activity" ||
+    intent === "weather_risk"
+  ) {
+    return intent;
+  }
+  return "general_weather";
+}
+
+interface StructuredPanelProps {
+  structured: StructuredAnalysis;
+  intent?: string;
+  intentLabel?: string;
+  degraded?: boolean;
+  onFollowup: () => void;
+}
+
+function StructuredPanel({
+  structured,
+  intent,
+  intentLabel,
+  degraded,
+  onFollowup,
+}: StructuredPanelProps) {
+  const hasLimits =
+    Boolean(structured.data_scope) ||
+    Boolean(structured.official_alerts) ||
+    Boolean(structured.thresholds_note);
+
+  return (
+    <section className="structured-panel" aria-label="Structured weather assessment">
+      <div className="structured-head">
+        <span className={`intent-badge intent-badge--${normaliseIntent(intent)}`}>
+          {intentLabel || "Weather assessment"}
+        </span>
+        {degraded && (
+          <span
+            className="degraded-badge"
+            title="AI narration was unavailable; this is the grounded data-based assessment."
+          >
+            <AlertIcon size={13} />
+            Data-only
+          </span>
+        )}
+      </div>
+
+      <div className="structured-block">
+        <h4 className="structured-title">Assessment</h4>
+        <p className="structured-assessment">
+          {renderMessageText(structured.assessment)}
+        </p>
+      </div>
+
+      {structured.evidence.length > 0 && (
+        <div className="structured-block">
+          <h4 className="structured-title">Forecast evidence</h4>
+          <div className="structured-evidence">
+            {structured.evidence.map((item, index) => (
+              <div className="evidence-item" key={`${item.label}-${index}`}>
+                <span className="evidence-label">{item.label}</span>
+                <span className="evidence-value">{item.value}</span>
+                {item.detail && (
+                  <span className="evidence-detail">{item.detail}</span>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {structured.risks.length > 0 && (
+        <div className="structured-block">
+          <h4 className="structured-title">Risks &amp; limitations</h4>
+          <ul className="structured-risks">
+            {structured.risks.map((risk, index) => {
+              const level = normaliseLevel(risk.level);
+              return (
+                <li className={`risk-item risk-item--${level}`} key={`${risk.title}-${index}`}>
+                  <span className={`risk-badge risk-badge--${level}`}>{level}</span>
+                  <div className="risk-body">
+                    <span className="risk-title">{risk.title}</span>
+                    {risk.detail && (
+                      <span className="risk-detail">{risk.detail}</span>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+
+      {structured.precautions.length > 0 && (
+        <div className="structured-block">
+          <h4 className="structured-title">Practical precautions</h4>
+          <ul className="structured-precautions">
+            {structured.precautions.map((precaution, index) => (
+              <li className="precaution-item" key={index}>
+                <CheckIcon size={15} />
+                <span>{precaution}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {structured.followups.length > 0 && (
+        <div className="structured-block">
+          <h4 className="structured-title">To refine this assessment</h4>
+          <div className="structured-followups">
+            {structured.followups.map((question, index) => (
+              <button
+                key={index}
+                type="button"
+                className="followup-chip"
+                onClick={onFollowup}
+                title="Click to answer in the chat"
+              >
+                {question}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {hasLimits && (
+        <div className="structured-limits">
+          {structured.data_scope && (
+            <p className="limit-line">
+              <InfoIcon size={13} />
+              <span>{structured.data_scope}</span>
+            </p>
+          )}
+          {structured.official_alerts && (
+            <p className="limit-line">
+              <InfoIcon size={13} />
+              <span>{structured.official_alerts}</span>
+            </p>
+          )}
+          {structured.thresholds_note && (
+            <p className="limit-line">
+              <InfoIcon size={13} />
+              <span>{structured.thresholds_note}</span>
+            </p>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function WeatherChat({
+  location,
+  session,
+  onSessionChange,
+}: WeatherChatProps) {
   const [input, setInput] = useState("");
-  const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [lastFailed, setLastFailed] = useState<string | null>(null);
+  const [category, setCategory] = useState<CategoryId>("general");
   const messagesRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  const { messages, isLoading, error, lastFailed } = session;
+  const activeCategory =
+    CATEGORIES.find((item) => item.id === category) ?? CATEGORIES[0];
 
   useEffect(() => {
     const container = messagesRef.current;
@@ -59,17 +298,13 @@ export function WeatherChat({ location }: WeatherChatProps) {
     }
   }, [messages, isLoading, error]);
 
-  // Reset conversation when the selected location changes so answers stay
-  // tied to the right place.
-  useEffect(() => {
-    setMessages([]);
-    setError(null);
-    setLastFailed(null);
-  }, [location.latitude, location.longitude]);
+  const focusInput = () => {
+    inputRef.current?.focus();
+    inputRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  };
 
   const runRequest = async (text: string, history: ChatHistoryMessage[]) => {
-    setIsLoading(true);
-    setError(null);
+    onSessionChange((prev) => ({ ...prev, isLoading: true, error: null }));
     try {
       const data = await sendChatMessage({
         message: text,
@@ -78,20 +313,33 @@ export function WeatherChat({ location }: WeatherChatProps) {
         longitude: location.longitude,
         history,
       });
-      setMessages((prev) => [
+      const assistantMessage: ChatUIMessage = {
+        id: nextId(),
+        role: "assistant",
+        text: data.response,
+        intent: data.intent,
+        intentLabel: data.intent_label,
+        structured: data.structured ?? null,
+        degraded: data.degraded,
+      };
+      onSessionChange((prev) => ({
         ...prev,
-        { id: nextId(), role: "assistant", text: data.response },
-      ]);
-      setLastFailed(null);
+        messages: [...prev.messages, assistantMessage],
+        isLoading: false,
+        error: null,
+        lastFailed: null,
+      }));
     } catch (err) {
-      setError(
+      const message =
         err instanceof Error
           ? err.message
-          : "The assistant couldn't respond. Please try again."
-      );
-      setLastFailed(text);
-    } finally {
-      setIsLoading(false);
+          : "The assistant couldn't respond. Please try again.";
+      onSessionChange((prev) => ({
+        ...prev,
+        isLoading: false,
+        error: message,
+        lastFailed: text,
+      }));
     }
   };
 
@@ -99,21 +347,30 @@ export function WeatherChat({ location }: WeatherChatProps) {
     const text = raw.trim();
     if (!text || isLoading) return;
 
-    const history: ChatHistoryMessage[] = messages.map((m) => ({
-      role: m.role,
-      content: m.text,
+    const history: ChatHistoryMessage[] = messages.map((message) => ({
+      role: message.role,
+      content: message.text,
     }));
 
-    setMessages((prev) => [...prev, { id: nextId(), role: "user", text }]);
+    onSessionChange((prev) => ({
+      ...prev,
+      messages: [...prev.messages, { id: nextId(), role: "user", text }],
+      error: null,
+    }));
     setInput("");
     void runRequest(text, history);
   };
 
   const retry = () => {
     if (!lastFailed || isLoading) return;
-    const history: ChatHistoryMessage[] = messages.map((m) => ({
-      role: m.role,
-      content: m.text,
+    const last = messages[messages.length - 1];
+    const base =
+      last && last.role === "user" && last.text === lastFailed
+        ? messages.slice(0, -1)
+        : messages;
+    const history: ChatHistoryMessage[] = base.map((message) => ({
+      role: message.role,
+      content: message.text,
     }));
     void runRequest(lastFailed, history);
   };
@@ -131,9 +388,12 @@ export function WeatherChat({ location }: WeatherChatProps) {
   };
 
   const clearChat = () => {
-    setMessages([]);
-    setError(null);
-    setLastFailed(null);
+    onSessionChange({
+      messages: [],
+      isLoading: false,
+      error: null,
+      lastFailed: null,
+    });
     setInput("");
   };
 
@@ -145,16 +405,16 @@ export function WeatherChat({ location }: WeatherChatProps) {
             <SparklesIcon size={22} />
           </div>
           <div className="chat-heading">
-            <h2 className="chat-title">AI Weather Assistant</h2>
+            <h2 className="chat-title">Weather decision assistant</h2>
             <p className="chat-subtitle">
-              Ask anything about the weather — grounded in live data
+              Crops, travel, outdoor plans and risk — grounded in live weather
             </p>
           </div>
           <div className="chat-location" title="Selected location">
             <MapPinIcon size={15} />
             <span>{location.name}</span>
           </div>
-          {messages.length > 0 && (
+          {(messages.length > 0 || error) && (
             <button
               type="button"
               className="chat-clear"
@@ -173,14 +433,35 @@ export function WeatherChat({ location }: WeatherChatProps) {
                 <SparklesIcon size={30} />
               </div>
               <h3 className="chat-empty-title">
-                Hi! I’m your weather assistant
+                Hi! I&apos;m your weather decision assistant
               </h3>
               <p className="chat-empty-text">
-                I can answer questions about current conditions and the forecast
-                for <strong>{location.displayName}</strong>. Try one of these:
+                I can help with crops, travel, outdoor activities and weather risks
+                for <strong>{location.displayName}</strong> using the live forecast.
+                Pick a category or ask your own question:
               </p>
+
+              <div
+                className="chat-categories"
+                role="group"
+                aria-label="Question categories"
+              >
+                {CATEGORIES.map(({ id, label, Icon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`chat-category${id === category ? " is-active" : ""}`}
+                    aria-pressed={id === category}
+                    onClick={() => setCategory(id)}
+                  >
+                    <Icon size={15} />
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
+
               <div className="chat-suggestions">
-                {SUGGESTIONS.map((question) => (
+                {activeCategory.questions.map((question) => (
                   <button
                     key={question}
                     type="button"
@@ -204,9 +485,27 @@ export function WeatherChat({ location }: WeatherChatProps) {
                   <SparklesIcon size={16} />
                 </span>
               )}
-              <div className={`chat-bubble chat-bubble--${message.role}`}>
-                {renderMessageText(message.text)}
-              </div>
+
+              {message.role === "user" ? (
+                <div className="chat-bubble chat-bubble--user">
+                  {renderMessageText(message.text)}
+                </div>
+              ) : (
+                <div className="chat-assistant-content">
+                  <div className="chat-bubble chat-bubble--assistant">
+                    {renderMessageText(message.text)}
+                  </div>
+                  {message.structured && (
+                    <StructuredPanel
+                      structured={message.structured}
+                      intent={message.intent}
+                      intentLabel={message.intentLabel}
+                      degraded={message.degraded}
+                      onFollowup={focusInput}
+                    />
+                  )}
+                </div>
+              )}
             </div>
           ))}
 
@@ -215,10 +514,12 @@ export function WeatherChat({ location }: WeatherChatProps) {
               <span className="chat-bubble-avatar">
                 <SparklesIcon size={16} />
               </span>
-              <div className="chat-bubble chat-bubble--assistant chat-typing">
-                <span />
-                <span />
-                <span />
+              <div className="chat-assistant-content">
+                <div className="chat-bubble chat-bubble--assistant chat-typing">
+                  <span />
+                  <span />
+                  <span />
+                </div>
               </div>
             </div>
           )}
@@ -246,11 +547,12 @@ export function WeatherChat({ location }: WeatherChatProps) {
 
         <form className="chat-input-form" onSubmit={handleSubmit}>
           <textarea
+            ref={inputRef}
             className="chat-input"
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder={`Ask about the weather in ${location.name}…`}
+            placeholder={`Ask about weather, crops, travel or plans in ${location.name}…`}
             rows={1}
             disabled={isLoading}
           />

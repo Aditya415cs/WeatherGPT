@@ -3,7 +3,7 @@ import "./App.css";
 import { WeatherDashboard } from "./components/WeatherDashboard";
 import { WeatherChat } from "./components/WeatherChat";
 import { ChatIcon, CloudLogo, DashboardIcon } from "./components/icons";
-import type { SelectedLocation } from "./types";
+import type { ChatSession, SelectedLocation } from "./types";
 
 type Section = "dashboard" | "chat";
 
@@ -18,9 +18,19 @@ const DEFAULT_LOCATION: SelectedLocation = {
   displayName: "San Francisco, California, United States",
 };
 
+const EMPTY_CHAT_SESSION: ChatSession = {
+  messages: [],
+  isLoading: false,
+  error: null,
+  lastFailed: null,
+};
+
 function App() {
   const [activeSection, setActiveSection] = useState<Section>("dashboard");
   const [location, setLocation] = useState<SelectedLocation>(DEFAULT_LOCATION);
+  // Chat state lives here (not inside WeatherChat) so switching between the
+  // Dashboard and Chat does not unmount it and lose the conversation.
+  const [chatSession, setChatSession] = useState<ChatSession>(EMPTY_CHAT_SESSION);
 
   return (
     <div className="app-shell">
@@ -63,7 +73,11 @@ function App() {
         {activeSection === "dashboard" ? (
           <WeatherDashboard location={location} onLocationChange={setLocation} />
         ) : (
-          <WeatherChat location={location} />
+          <WeatherChat
+            location={location}
+            session={chatSession}
+            onSessionChange={setChatSession}
+          />
         )}
       </main>
 

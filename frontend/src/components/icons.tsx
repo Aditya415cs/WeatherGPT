@@ -34,7 +34,8 @@ export function weatherCategory(
 export interface WeatherIconProps {
   code: number | null | undefined;
   size?: number;
-  isDay?: boolean | null;
+  /** Open-Meteo returns 1 for day and 0 for night. */
+  isDay?: number | null;
   className?: string;
 }
 
@@ -389,6 +390,58 @@ export function RefreshIcon({ size = 18, className }: IconProps) {
     <svg {...base(size, className)}>
       <path d="M21 12a9 9 0 1 1-3-6.7" />
       <path d="M21 4v5h-5" />
+    </svg>
+  );
+}
+
+export function LeafIcon({ size = 18, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <path d="M20 4c0 9-5.5 15-12 15H4c0-8 5.5-15 12-15h4Z" />
+      <path d="M4 20c2.5-4.5 6-7.5 11-9" />
+    </svg>
+  );
+}
+
+export function PlaneIcon({ size = 18, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5l8 2.5Z" />
+    </svg>
+  );
+}
+
+export function TrophyIcon({ size = 18, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <path d="M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0V4Z" />
+      <path d="M7 5H4v2a4 4 0 0 0 4 4M17 5h3v2a4 4 0 0 1-4 4" />
+    </svg>
+  );
+}
+
+export function ShieldIcon({ size = 18, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <path d="M12 3 4.5 6v5.5c0 4.5 3.2 8.1 7.5 9.5 4.3-1.4 7.5-5 7.5-9.5V6L12 3Z" />
+      <path d="m9 12 2 2 4-4" />
+    </svg>
+  );
+}
+
+export function CheckIcon({ size = 18, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <path d="m4 12.5 5 5L20 6.5" />
+    </svg>
+  );
+}
+
+export function InfoIcon({ size = 18, className }: IconProps) {
+  return (
+    <svg {...base(size, className)}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 11v6M12 7.5h.01" />
     </svg>
   );
 }

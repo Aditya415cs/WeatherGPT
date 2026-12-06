@@ -1,22 +1,25 @@
-from fastapi import FastAPI, HTTPException
+"""WeatherGPT FastAPI application.
+
+Existing endpoints keep their original response shapes. The chat endpoint is
+extended (additively) with intent + structured decision-support fields and
+graceful degradation when the weather service or LLM is unavailable.
+"""
+
+from __future__ import annotations
+
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-import httpx
-import os
-from datetime import date as date_cls
-from typing import List
-from pydantic import BaseModel, Field
-from dotenv import load_dotenv
 
-# Load environment variables from backend/.env BEFORE reading them
-load_dotenv()
+import assistant
+from config import GEOCODING_URL, OPEN_METEO_BASE_URL
+from schemas import ChatRequest, ChatResponse
+from weather_service import (
+    condition_for,
+    fetch_open_meteo,
+    fetch_weather_bundle,
+)
 
-# Configuration
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-# Model available to this key. Llama 3.3 models are no longer exposed on Groq;
-# gpt-oss-120b is the current high-quality default.
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-
-app = FastAPI(title="WeatherGPT API")
+app = FastAPI(title="WeatherGPT API", version="2.0.0")
 
 # CORS for local Vite development
 app.add_middleware(
@@ -31,105 +34,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Open-Meteo configuration
-OPEN_METEO_BASE_URL = "https://api.open-meteo.com/v1"
-GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
-
-# Shared WMO weathercode -> human readable condition
-WEATHERCODE_MAP = {
-    0: "Clear sky",
-    1: "Mainly clear",
-    2: "Partly cloudy",
-    3: "Overcast",
-    45: "Fog",
-    48: "Depositing rime fog",
-    51: "Light drizzle",
-    53: "Moderate drizzle",
-    55: "Dense drizzle",
-    56: "Light freezing drizzle",
-    57: "Dense freezing drizzle",
-    61: "Slight rain",
-    63: "Moderate rain",
-    65: "Heavy rain",
-    66: "Light freezing rain",
-    67: "Heavy freezing rain",
-    71: "Slight snow fall",
-    73: "Moderate snow fall",
-    75: "Heavy snow fall",
-    77: "Snow grains",
-    80: "Slight rain showers",
-    81: "Moderate rain showers",
-    82: "Violent rain showers",
-    95: "Thunderstorm",
-    96: "Thunderstorm with slight hail",
-    99: "Thunderstorm with heavy hail",
-}
-
-
-def condition_for(code):
-    try:
-        return WEATHERCODE_MAP.get(int(code), "Unknown")
-    except (TypeError, ValueError):
-        return "Unknown"
-
-
-async def fetch_open_meteo(url: str, params: dict) -> dict:
-    """Fetch from Open-Meteo API with timeout and error handling."""
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        try:
-            response = await client.get(url, params=params)
-            response.raise_for_status()
-            return response.json()
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code == 404:
-                raise HTTPException(status_code=404, detail="Location not found")
-            raise HTTPException(status_code=502, detail="Weather service error")
-        except httpx.RequestError:
-            raise HTTPException(status_code=504, detail="Weather service timeout")
-
-
-def _current_hour_index(hourly_times, current_time) -> int:
-    """Find the index in the hourly arrays that matches the current hour."""
-    if not hourly_times or not current_time:
-        return 0
-    current_hour = str(current_time)[:13]  # e.g. "2026-12-05T23"
-    for i, t in enumerate(hourly_times):
-        if str(t)[:13] == current_hour:
-            return i
-    return 0
-
-
-def _at(arr, idx, default=None):
-    """Safely read arr[idx]."""
-    try:
-        if arr is None:
-            return default
-        return arr[idx]
-    except (IndexError, TypeError):
-        return default
-
-
-# --- Models ---
-
-class ChatMessage(BaseModel):
-    role: str = Field(description="Role: 'system', 'user', or 'assistant'")
-    content: str = Field(description="The message content")
-
-
-class ChatRequest(BaseModel):
-    message: str = Field(description="User's current question")
-    location_name: str = Field(default="", description="Selected city/location name")
-    latitude: float = Field(default=0.0, description="Latitude coordinate")
-    longitude: float = Field(default=0.0, description="Longitude coordinate")
-    history: List[ChatMessage] = Field(
-        default_factory=list, description="Optional conversation history"
-    )
-
-
-class ChatResponse(BaseModel):
-    response: str = Field(description="AI-generated weather assistant response")
-    context: dict = Field(description="Weather context used for the response")
 
 
 # --- Root & Health ---
@@ -147,7 +51,7 @@ async def health_check():
 # --- Geocoding / Location Search ---
 
 @app.get("/api/weather/search", tags=["weather"])
-async def search_location(q: str = ""):
+async def search_location(q: str = Query("", max_length=120)):
     """Search for a location using Open-Meteo Geocoding API."""
     if not q or len(q.strip()) < 2:
         raise HTTPException(
@@ -170,9 +74,9 @@ async def search_location(q: str = ""):
     results = []
     for place in data["results"]:
         name = place.get("name", "") or ""
-        admin1 = place.get("admin1", "") or ""   # state / region
+        admin1 = place.get("admin1", "") or ""  # state / region
         country = place.get("country", "") or ""
-        parts = [p for p in [name, admin1, country] if p]
+        parts = [part for part in [name, admin1, country] if part]
         results.append(
             {
                 "name": name,
@@ -191,48 +95,33 @@ async def search_location(q: str = ""):
 # --- Current Weather ---
 
 @app.get("/api/weather/current", tags=["weather"])
-async def get_current_weather(lat: float, lon: float, name: str = ""):
+async def get_current_weather(
+    lat: float = Query(..., ge=-90.0, le=90.0),
+    lon: float = Query(..., ge=-180.0, le=180.0),
+    name: str = Query("", max_length=200),
+):
     """Get current weather for a latitude/longitude coordinate."""
-    params = {
-        "latitude": lat,
-        "longitude": lon,
-        "current_weather": "true",
-        "hourly": (
-            "temperature_2m,weathercode,relativehumidity_2m,windspeed_10m,"
-            "visibility,uv_index,precipitation,apparent_temperature"
-        ),
-        "daily": "sunrise,sunset",
-        "timezone": "auto",
-    }
-
-    data = await fetch_open_meteo(f"{OPEN_METEO_BASE_URL}/forecast", params)
-
-    if not data or "current_weather" not in data:
-        raise HTTPException(status_code=502, detail="Failed to fetch current weather")
-
-    current = data.get("current_weather") or {}
-    hourly = data.get("hourly") or {}
-    daily = data.get("daily") or {}
-
-    idx = _current_hour_index(hourly.get("time"), current.get("time"))
-    weathercode = current.get("weathercode")
+    bundle = await fetch_weather_bundle(lat, lon, name=name, hours=2, days=1)
+    current = bundle.get("current") or {}
+    daily = bundle.get("daily") or []
+    today = daily[0] if daily else {}
 
     return {
         "latitude": lat,
         "longitude": lon,
         "location": name or f"{lat:.4f}, {lon:.4f}",
         "temperature": current.get("temperature"),
-        "feels_like": _at(hourly.get("apparent_temperature"), idx),
-        "condition": condition_for(weathercode),
-        "weathercode": weathercode,
+        "feels_like": current.get("feels_like"),
+        "condition": current.get("condition") or "Unknown",
+        "weathercode": current.get("weathercode"),
         "is_day": current.get("is_day"),
-        "humidity": _at(hourly.get("relativehumidity_2m"), idx),
-        "wind_speed": _at(hourly.get("windspeed_10m"), idx),
-        "visibility": _at(hourly.get("visibility"), idx),
-        "uv_index": _at(hourly.get("uv_index"), idx),
-        "precipitation": _at(hourly.get("precipitation"), idx),
-        "sunrise": _at(daily.get("sunrise"), 0),
-        "sunset": _at(daily.get("sunset"), 0),
+        "humidity": current.get("humidity"),
+        "wind_speed": current.get("wind_speed"),
+        "visibility": current.get("visibility"),
+        "uv_index": current.get("uv_index"),
+        "precipitation": current.get("precipitation"),
+        "sunrise": today.get("sunrise"),
+        "sunset": today.get("sunset"),
         "time": current.get("time"),
     }
 
@@ -240,7 +129,11 @@ async def get_current_weather(lat: float, lon: float, name: str = ""):
 # --- Hourly Forecast ---
 
 @app.get("/api/weather/hourly", tags=["weather"])
-async def get_hourly_forecast(lat: float, lon: float, hours: int = 24):
+async def get_hourly_forecast(
+    lat: float = Query(..., ge=-90.0, le=90.0),
+    lon: float = Query(..., ge=-180.0, le=180.0),
+    hours: int = Query(24, ge=1, le=48),
+):
     """Get hourly forecast for a latitude/longitude coordinate."""
     params = {
         "latitude": lat,
@@ -265,15 +158,17 @@ async def get_hourly_forecast(lat: float, lon: float, hours: int = 24):
     limit = min(hours, len(times))
     forecast = []
     for i in range(limit):
-        code = _at(weathercodes, i)
+        code = weathercodes[i] if i < len(weathercodes) else None
         forecast.append(
             {
                 "time": times[i],
-                "temperature": _at(temperatures, i),
+                "temperature": temperatures[i] if i < len(temperatures) else None,
                 "condition": condition_for(code),
                 "weathercode": code,
-                "humidity": _at(humidities, i),
-                "precipitation_chance": _at(precipitations, i),
+                "humidity": humidities[i] if i < len(humidities) else None,
+                "precipitation_chance": (
+                    precipitations[i] if i < len(precipitations) else None
+                ),
             }
         )
 
@@ -283,7 +178,10 @@ async def get_hourly_forecast(lat: float, lon: float, hours: int = 24):
 # --- 7-Day Daily Forecast ---
 
 @app.get("/api/weather/daily", tags=["weather"])
-async def get_daily_forecast(lat: float, lon: float):
+async def get_daily_forecast(
+    lat: float = Query(..., ge=-90.0, le=90.0),
+    lon: float = Query(..., ge=-180.0, le=180.0),
+):
     """Get 7-day daily forecast for a latitude/longitude coordinate."""
     params = {
         "latitude": lat,
@@ -308,15 +206,17 @@ async def get_daily_forecast(lat: float, lon: float):
     forecast = []
     limit = min(7, len(dates))
     for i in range(limit):
-        code = _at(weathercodes, i)
+        code = weathercodes[i] if i < len(weathercodes) else None
         forecast.append(
             {
                 "date": dates[i],
                 "condition": condition_for(code),
                 "weathercode": code,
-                "min_temp": _at(min_temps, i),
-                "max_temp": _at(max_temps, i),
-                "precipitation_chance": _at(precip_probs, i),
+                "min_temp": min_temps[i] if i < len(min_temps) else None,
+                "max_temp": max_temps[i] if i < len(max_temps) else None,
+                "precipitation_chance": (
+                    precip_probs[i] if i < len(precip_probs) else None
+                ),
             }
         )
 
@@ -325,150 +225,22 @@ async def get_daily_forecast(lat: float, lon: float):
 
 # --- AI Chat Endpoint ---
 
-@app.post("/api/chat", tags=["chat"])
+@app.post("/api/chat", response_model=ChatResponse, tags=["chat"])
 async def chat(request: ChatRequest):
-    """AI Weather Assistant endpoint backed by Groq."""
-    if not GROQ_API_KEY:
+    """Weather decision assistant endpoint backed by deterministic analysis + Groq.
+
+    The response keeps the original ``response`` and ``context`` fields and adds
+    ``intent``, ``structured``, ``degraded`` and follow-up information. If Groq
+    is unavailable, a grounded deterministic answer is returned instead of an
+    error (``degraded: true``).
+    """
+    try:
+        return await assistant.analyze_chat(request)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - do not leak internals/secrets
+        print(f"Unexpected chat error: {exc}")
         raise HTTPException(
             status_code=500,
-            detail="Groq API key not configured. Please set GROQ_API_KEY in backend/.env.",
+            detail="The assistant could not complete this request. Please try again.",
         )
-
-    lat = request.latitude
-    lon = request.longitude
-    weather_parts = []
-
-    if lat != 0.0 and lon != 0.0:
-        try:
-            params = {
-                "latitude": lat,
-                "longitude": lon,
-                "current_weather": "true",
-                "hourly": (
-                    "temperature_2m,weathercode,relativehumidity_2m,"
-                    "windspeed_10m,visibility,uv_index,apparent_temperature"
-                ),
-                "daily": "temperature_2m_max,temperature_2m_min,weathercode,precipitation_probability_max",
-                "timezone": "auto",
-                "forecast_days": 7,
-            }
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get(f"{OPEN_METEO_BASE_URL}/forecast", params=params)
-                resp.raise_for_status()
-                wdata = resp.json()
-        except Exception as e:  # noqa: BLE001
-            wdata = None
-            print(f"Weather API error for chat context: {e}")
-    else:
-        wdata = None
-
-    if wdata and "current_weather" in wdata:
-        current = wdata.get("current_weather") or {}
-        hourly = wdata.get("hourly") or {}
-        daily = wdata.get("daily") or {}
-        idx = _current_hour_index(hourly.get("time"), current.get("time"))
-
-        weather_parts.append(f"- Current condition: {condition_for(current.get('weathercode'))}")
-        if current.get("temperature") is not None:
-            weather_parts.append(f"- Temperature: {current.get('temperature')}°C")
-        feels = _at(hourly.get("apparent_temperature"), idx)
-        if feels is not None:
-            weather_parts.append(f"- Feels like: {feels}°C")
-        humidity = _at(hourly.get("relativehumidity_2m"), idx)
-        if humidity is not None:
-            weather_parts.append(f"- Humidity: {humidity}%")
-        wind = _at(hourly.get("windspeed_10m"), idx)
-        if wind is not None:
-            weather_parts.append(f"- Wind: {wind} km/h")
-        uv = _at(hourly.get("uv_index"), idx)
-        if uv is not None:
-            weather_parts.append(f"- UV index: {uv}")
-
-        highs = daily.get("temperature_2m_max") or []
-        lows = daily.get("temperature_2m_min") or []
-        codes = daily.get("weathercode") or []
-        dates = daily.get("time") or []
-        rain_chances = daily.get("precipitation_probability_max") or []
-
-        if current.get("time"):
-            weather_parts.append(
-                f"- Local time now: {str(current.get('time')).replace('T', ' ')}"
-            )
-        if highs and lows:
-            weather_parts.append("- 7-day outlook (dates are authoritative):")
-            for i in range(min(7, len(highs))):
-                date_str = _at(dates, i) or ""
-                weekday = ""
-                if date_str:
-                    try:
-                        weekday = date_cls.fromisoformat(date_str).strftime("%A")
-                    except ValueError:
-                        weekday = ""
-                day_label = " ".join(p for p in [date_str, weekday] if p) or f"Day {i + 1}"
-                rain = _at(rain_chances, i)
-                rain_txt = f", rain chance {rain}%" if rain is not None else ""
-                weather_parts.append(
-                    f"  * {day_label}: {condition_for(_at(codes, i))}, "
-                    f"low {_at(lows, i)}°C, high {_at(highs, i)}°C{rain_txt}"
-                )
-
-    location_label = request.location_name or (
-        f"{lat:.2f}, {lon:.2f}" if lat and lon else "the selected location"
-    )
-
-    system_prompt = (
-        "You are a helpful weather assistant. Answer the user's question using ONLY "
-        "the supplied weather data for the given location. Rules:\n"
-        "1. Never invent weather conditions, temperatures, or forecasts.\n"
-        "2. If the required information is not present, say so clearly.\n"
-        "3. Keep answers conversational, friendly and concise (2-4 sentences).\n"
-        "4. Quote the location by name when relevant.\n"
-        "5. Use metric units (°C, km/h).\n"
-        "6. When the user says 'today', 'tomorrow', 'this weekend', map it to the "
-        "dated entries in the 7-day outlook rather than guessing.\n"
-        "7. If asked something unrelated to weather, politely steer back to weather."
-    )
-
-    weather_context = (
-        f"Weather data for {location_label}:\n" + "\n".join(weather_parts)
-        if weather_parts
-        else f"No live weather data is available for {location_label}."
-    )
-
-    messages_payload = [{"role": "system", "content": system_prompt}]
-    for msg in request.history:
-        if msg.role in ("user", "assistant"):
-            messages_payload.append({"role": msg.role, "content": msg.content})
-    messages_payload.append(
-        {"role": "user", "content": f"{weather_context}\n\nUser question: {request.message}"}
-    )
-
-    try:
-        from groq import Groq
-
-        client = Groq(api_key=GROQ_API_KEY)
-        completion = client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=messages_payload,
-            temperature=0.5,
-            max_tokens=400,
-        )
-        ai_response = (completion.choices[0].message.content or "").strip()
-        return ChatResponse(
-            response=ai_response,
-            context={
-                "latitude": lat,
-                "longitude": lon,
-                "location_name": location_label,
-                "model": GROQ_MODEL,
-            },
-        )
-    except Exception as e:  # noqa: BLE001
-        # Map common Groq failures to useful HTTP errors without leaking secrets
-        msg = str(e)
-        status = 502
-        if "api_key" in msg.lower() or "authentication" in msg.lower() or "401" in msg:
-            status = 500
-        elif "rate limit" in msg.lower() or "429" in msg:
-            status = 503
-        raise HTTPException(status_code=status, detail=f"Groq request failed: {msg}")
